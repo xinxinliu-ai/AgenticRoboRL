@@ -14,6 +14,11 @@
 
 </div>
 
+> [!NOTE]
+> This branch is the legacy v0.1 release used for the original AgenticRoboRL paper's results (training with `rl/train_rl.py`).
+> The maintained v0.2 version, which trains with verl (`agenticroborl/trainer/train_verl.py`) and adds Robo-MOPD, is on
+> [`main`](https://github.com/xinxinliu-ai/AgenticRoboRL/tree/main).
+
 ## 📑 Table of Contents
 
 - [📖 Introduction](#-introduction)
