@@ -1,0 +1,7 @@
+{
+  "student_model": "/path/to/student/checkpoint",
+  "teachers": {
+    "libero_pro": "/path/to/teacher/libero_pro",
+    "robocasa": "/path/to/teacher/robocasa"
+  }
+}

@@ -1,4 +1,4 @@
-"""The single-machine controller (rl/local_ctl.py) with the minimal harness (harnesses/minimal/): a whole RL round --
+"""The single-machine controller (agenticroborl/trainer/rl/local.py) with the minimal harness (harnesses/minimal/): a whole RL round --
 model server, recording proxy, episodes, result.json, build_round, trainer -- without a GPU and without any RPent file."""
 from __future__ import annotations
 
@@ -11,11 +11,14 @@ from pathlib import Path
 
 import pytest
 import yaml
+pytest.importorskip("uvicorn")
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
 from conftest import ROOT
 
-sys.path.insert(0, str(ROOT / "rl"))
-import harness_cfg as HC  # noqa: E402
-import local_ctl as LC  # noqa: E402
+sys.path.insert(0, str(ROOT))
+import agenticroborl.trainer.rl.harness_config as HC  # noqa: E402
+import agenticroborl.trainer.rl.local as LC  # noqa: E402
 
 MIN = ROOT / "harnesses" / "minimal"
 
@@ -43,7 +46,7 @@ def make_cfg(tmp_path, **episode):
 
 
 def ctl(*args, expect=0):
-    r = subprocess.run([sys.executable, str(ROOT / "rl" / "local_ctl.py"), *map(str, args)], capture_output=True, text=True, cwd=str(ROOT))
+    r = subprocess.run([sys.executable, str(ROOT / "agenticroborl/trainer/rl/local.py"), *map(str, args)], capture_output=True, text=True, cwd=str(ROOT))
     assert r.returncode == expect, r.stdout[-3000:] + r.stderr[-3000:]
     return r.stdout + r.stderr
 
@@ -179,7 +182,7 @@ def test_vars_shards_and_merged_report(tmp_path):
     procs = []
     for g in (0, 1):
         run = tmp_path / f"shard{g}"
-        cmd = [sys.executable, str(ROOT / "rl" / "local_ctl.py"), "eval", "--config", str(d / "harness.yaml"), "--run-dir", str(run),
+        cmd = [sys.executable, str(ROOT / "agenticroborl/trainer/rl/local.py"), "eval", "--config", str(d / "harness.yaml"), "--run-dir", str(run),
                "--weights", "w", "--tag", "pilot", "--init-key", "eval_init_ids", "--shard", f"{g}/2", "--var", f"gpu={g}", "--var", f"model_port={free_port()}",
                "--var", f"proxy_port={free_port()}"]
         procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=str(ROOT)))
@@ -288,3 +291,21 @@ def test_validation_inits_choose_the_pool_and_never_mix_with_the_other_inits(tmp
     (Path(cfg).parent / "tasks.jsonl").write_text("\n".join(json.dumps(t) for t in tasks) + "\n")
     with pytest.raises(HC.ConfigError, match=r"eval_init_ids and val_init_ids share \[3\]"):
         HC.load(cfg)
+
+
+def test_restart_takes_a_new_pool_report(tmp_path):
+    """the paper's pool refresh: stop at a round boundary, start again in the same run dir with another report"""
+    cfg, run = make_cfg(tmp_path), tmp_path / "run"
+
+    def report(path, tid):
+        rates = {t: {"success_rate": 0.5 if t == tid else 0.0} for t in ("reach/a", "reach/b", "reach/c")}
+        path.write_text(json.dumps({"tasks": rates}))
+        return path
+
+    ctl("train", "--config", cfg, "--run-dir", run, "--weights", "start-weights", "--rounds", 1, "--groups", 2,
+        "--pool-report", report(tmp_path / "pool_a.json", "reach/a"))
+    ctl("train", "--config", cfg, "--run-dir", run, "--rounds", 2, "--groups", 2,
+        "--pool-report", report(tmp_path / "pool_b.json", "reach/b"))
+    r0 = json.loads((run / "rounds" / "r0" / "groups.json").read_text())
+    r1 = json.loads((run / "rounds" / "r1" / "groups.json").read_text())
+    assert {t for t, _ in r0} == {"reach/a"} and {t for t, _ in r1} == {"reach/b"}

@@ -1,0 +1,4049 @@
+diff --git a/robots/libero/env_client.py b/robots/libero/env_client.py
+index ec2bc77..5f2ee67 100644
+--- a/robots/libero/env_client.py
++++ b/robots/libero/env_client.py
+@@ -131,3 +131,14 @@ class LiberoEnvClient(BaseEnvClient):
+         return self._client.call(
+             "env.get_task_language", timeout_s=self._TIMEOUT_S["default"]
+         )
++
++    def get_env_meta(self) -> dict:
++        """The suite / task / seed the env_server was launched with."""
++        return self._client.call("env.get_env_meta", timeout_s=self._TIMEOUT_S["default"])
++
++    def goal_probe(self) -> dict:
++        """Official goal predicates and their current truth (no env step).
++
++        For the sim-truth recorder only; never route this into a tool result.
++        """
++        return self._client.call("env.goal_probe", timeout_s=self._TIMEOUT_S["default"])
+diff --git a/robots/libero/env_server.py b/robots/libero/env_server.py
+index 6553db8..46e5577 100644
+--- a/robots/libero/env_server.py
++++ b/robots/libero/env_server.py
+@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
+ 
+ import numpy as np
+ 
++from robots.libero import goal_probe as _goal_probe
+ from rpent.robots.components.env_facade_base import BaseEnvFacade
+ from rpent.utils.config import (
+     get_repo_root,
+@@ -178,6 +179,7 @@ class LiberoEnvFacade(BaseEnvFacade):
+                 "env.render_camera": self.render_camera,
+                 "env.get_camera_meta": self.get_camera_meta,
+                 "env.get_task_language": self.get_task_language,
++                "env.goal_probe": self.goal_probe,
+             }
+         )
+         self._readonly_methods.add("env.get_task_language")
+@@ -298,6 +300,14 @@ class LiberoEnvFacade(BaseEnvFacade):
+     def get_task_language(self) -> str | None:
+         return self._env.task_descriptions[self._env_idx]
+ 
++    def goal_probe(self) -> dict:
++        """Truth of the official goal predicates right now (no env step).
++
++        Training / audit side only: the agent never receives this through a
++        tool. See :mod:`robots.libero.goal_probe`.
++        """
++        return _goal_probe.probe(self._env, env_idx=self._env_idx)
++
+ 
+ # ---------------------------------------------------------------------------
+ # Main
+diff --git a/robots/libero/goal_probe.py b/robots/libero/goal_probe.py
+new file mode 100644
+index 0000000..289ef50
+--- /dev/null
++++ b/robots/libero/goal_probe.py
+@@ -0,0 +1,238 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Read-only probe of the official LIBERO goal predicates (env_server side).
++
++The probe never steps, resets or re-seeds the environment. It reads, through
++the RLinf subprocess worker's ``env_call`` channel, exactly what the official
++success check reads:
++
++* ``parsed_problem`` of the BDDL file the worker actually loaded
++  (``goal_state`` = the conjunction the official ``_check_success`` evaluates,
++  ``regions`` = region name -> target fixture/object, ``objects`` = category
++  -> instance names);
++* ``_eval_predicate(atom)`` for every goal atom (the same function
++  ``_check_success`` folds with ``and``);
++* ``_check_success()`` itself.
++
++Object positions come from the env's ``current_raw_obs`` (robosuite
++``<object>_pos`` observables), which the harness already has; no extra
++render or simulation step is involved.
++
++The result is plain JSON-able data. It is meant for the training / audit
++side only and must never be routed into a planner-visible tool result.
++"""
++
++from __future__ import annotations
++
++import traceback
++from typing import Any
++
++import numpy as np
++
++SCHEMA = "libero_goal_probe/1"
++
++#: Goal predicates whose semantics we looked up in liberopro 0.2.0
++#: (envs/predicates/base_predicates.py, object_states/base_object_states.py,
++#: objects/site_object.py, objects/articulated_objects.py).
++KNOWN_PREDICATES = {
++    # In(obj, region): region.check_contact(obj) [True for sites] and
++    # region.check_contain(obj) = object body centre inside the site box
++    # (size rotated by the site frame, lower z extended by 1 cm). A centre
++    # test, not a contact/stability test.
++    "in": 2,
++    # On(obj, target): site target -> site.under(obj centre) [centre within
++    # the site footprint and z within (size_z-0.005, size_z+0.10) above it]
++    # and contact between obj and the site's parent body; object target ->
++    # obj z <= target z, contact, and xy distance < 3 cm.
++    "on": 2,
++    # Open/Close(articulated region): joint qpos against the object's
++    # default open / close ranges.
++    "open": 1,
++    "close": 1,
++    # TurnOn/TurnOff(object): joint qpos against turn-on / turn-off ranges.
++    "turnon": 1,
++    "turnoff": 1,
++}
++
++
++def _to_jsonable(x: Any) -> Any:
++    if isinstance(x, np.ndarray):
++        return x.tolist()
++    if isinstance(x, np.generic):
++        return x.item()
++    if isinstance(x, dict):
++        return {str(k): _to_jsonable(v) for k, v in x.items()}
++    if isinstance(x, (list, tuple)):
++        return [_to_jsonable(v) for v in x]
++    return x
++
++
++def _atom_dict(atom: list[str]) -> dict[str, Any]:
++    pred = str(atom[0]).lower()
++    args = [str(a) for a in atom[1:]]
++    arity = KNOWN_PREDICATES.get(pred)
++    if arity is None:
++        support = "unsupported_predicate"
++    elif arity != len(args):
++        support = "unsupported_arity"
++    else:
++        support = "supported"
++    return {"id": f"{pred}({','.join(args)})", "pred": pred, "args": args, "support": support}
++
++
++def object_positions(raw_obs: dict | None) -> dict[str, list[float]]:
++    """``<name>_pos`` observables of the scene objects (world frame)."""
++    if not isinstance(raw_obs, dict):
++        return {}
++    out = {}
++    for key, value in raw_obs.items():
++        if not key.endswith("_pos") or "robot0" in key or "to_robot" in key:
++            continue
++        try:
++            out[key[:-4]] = [float(v) for v in np.asarray(value).reshape(-1)[:3]]
++        except Exception:
++            continue
++    return out
++
++
++#: Distributions whose versions are recorded with every probe (the worker
++#: cannot report them itself); ``runner/check_sim_truth_probe.py`` verifies
++#: the same names before recording is enabled on a node.
++VERSIONED_DISTS = ("rpent-liberopro", "rpent-libero", "rpent-rlinf", "robosuite", "mujoco")
++
++#: Names the probe calls on the innermost problem env through the worker's
++#: ``env_call``. The worker loop has no try/except, so a missing name would
++#: kill the worker: the deploy-time check confirms them, the probe uses no
++#: others. ``_check_success`` / ``_eval_predicate`` are what the env itself
++#: runs on every step.
++WORKER_CALLS = ("__getattribute__", "_eval_predicate", "_check_success")
++WORKER_ATTRS = ("parsed_problem", "bddl_file_name")
++
++
++def dist_versions() -> dict[str, str | None]:
++    import importlib.metadata as md
++
++    out = {}
++    for name in VERSIONED_DISTS:
++        try:
++            out[name] = md.version(name)
++        except Exception:  # noqa: BLE001 - absent or unnamed distribution
++            out[name] = None
++    return out
++
++
++_VERSIONS: dict[str, str | None] | None = None
++
++#: Error marker returned by a worker patched with runner/patch_rlinf_worker.py
++ENV_CALL_ERROR_KEY = "__env_call_error__"
++
++
++class WorkerCallError(RuntimeError):
++    """The worker answered an ``env_call`` with an error marker."""
++
++
++def worker_call(worker: Any, method: str, args: list | None = None) -> Any:
++    """``env_call`` on the innermost env; an error marker becomes an exception here."""
++    ret = worker.env_call(method, list(args or []))
++    if isinstance(ret, dict) and ENV_CALL_ERROR_KEY in ret:
++        raise WorkerCallError(f"{method}: {ret[ENV_CALL_ERROR_KEY]}")
++    return ret
++
++
++def probe(env: Any, *, env_idx: int = 0) -> dict[str, Any]:
++    """Return the goal specification and the current truth of every goal atom.
++
++    ``env`` is the RLinf ``LiberoEnv`` owned by the env_server (num_envs=1).
++    Every failure raised in THIS process is reported inside the dict
++    (``ok`` / ``error``) and never propagates. Exceptions inside the worker
++    subprocess are only survivable when the installed RLinf worker carries
++    the protected ``env_call`` entry (runner/patch_rlinf_worker.py), which
++    answers with an error marker that :func:`worker_call` turns into a
++    per-atom / per-probe error here; runner/check_sim_truth_probe.py refuses
++    to enable recording without it. Independently, the probe restricts
++    itself to :data:`WORKER_CALLS` / :data:`WORKER_ATTRS`, which the
++    environment itself relies on every step, and to atoms from its own goal.
++
++    Side effect to know about: ``TurnOn`` / ``TurnOff`` predicates call the
++    object's ``turn_on`` / ``turn_off`` which (for the flat stove) write the
++    burner visualisation flag from the joint position; the env's own
++    ``_post_process`` performs the same write on every step, so the probe
++    writes the value the env would write anyway. Not verified in simulation.
++    """
++    global _VERSIONS
++    out: dict[str, Any] = {"schema": SCHEMA, "ok": False}
++    try:
++        if _VERSIONS is None:
++            _VERSIONS = dist_versions()
++        out["versions"] = _VERSIONS
++        worker = env.env.workers[env_idx]
++        parsed = worker_call(worker, "__getattribute__", ["parsed_problem"])
++        out["bddl_file"] = worker_call(worker, "__getattribute__", ["bddl_file_name"])
++        out["problem_name"] = parsed.get("problem_name")
++        lang = parsed.get("language_instruction")
++        out["language"] = " ".join(lang) if isinstance(lang, (list, tuple)) else lang
++        goal_state = [list(map(str, a)) for a in parsed.get("goal_state", [])]
++        out["goal_state"] = goal_state
++        atoms = [_atom_dict(a) for a in goal_state]
++        regions = parsed.get("regions", {}) or {}
++        out["regions"] = {
++            name: {"target": (spec or {}).get("target")}
++            for name, spec in regions.items()
++            if any(name in a["args"] for a in atoms)
++        }
++        out["objects"] = _to_jsonable(parsed.get("objects", {}))
++        out["fixtures"] = _to_jsonable(parsed.get("fixtures", {}))
++        for atom in atoms:
++            try:
++                atom["value"] = bool(
++                    worker_call(worker, "_eval_predicate", [_original_case(goal_state, atom)])
++                )
++            except Exception as exc:  # noqa: BLE001 - reported, never raised
++                atom["value"] = None
++                atom["error"] = f"{type(exc).__name__}: {exc}"
++        out["atoms"] = atoms
++        try:
++            out["check_success"] = bool(worker_call(worker, "_check_success"))
++        except Exception as exc:  # noqa: BLE001
++            out["check_success"] = None
++            out["check_success_error"] = f"{type(exc).__name__}: {exc}"
++        try:
++            out["elapsed_steps"] = int(np.asarray(env.elapsed_steps).reshape(-1)[env_idx])
++        except Exception:
++            out["elapsed_steps"] = None
++        raw = None
++        try:
++            raw = env.current_raw_obs[env_idx] if env.current_raw_obs is not None else None
++        except Exception:
++            raw = None
++        out["object_positions"] = object_positions(raw)
++        try:
++            out["task_language"] = env.task_descriptions[env_idx]
++        except Exception:
++            out["task_language"] = None
++        out["ok"] = True
++    except Exception as exc:  # noqa: BLE001
++        out["error"] = f"{type(exc).__name__}: {exc}"
++        out["traceback"] = traceback.format_exc()
++    return _to_jsonable(out)
++
++
++def _original_case(goal_state: list[list[str]], atom: dict[str, Any]) -> list[str]:
++    """The goal atom as written in the BDDL (``_eval_predicate`` looks the
++    predicate up by its original spelling, e.g. ``In`` / ``On``)."""
++    for raw in goal_state:
++        if str(raw[0]).lower() == atom["pred"] and [str(a) for a in raw[1:]] == atom["args"]:
++            return list(raw)
++    return [atom["pred"], *atom["args"]]
+diff --git a/robots/libero/guides/finish_direct/pro_hybrid_guide.md b/robots/libero/guides/finish_direct/pro_hybrid_guide.md
+new file mode 100644
+index 0000000..5060b50
+--- /dev/null
++++ b/robots/libero/guides/finish_direct/pro_hybrid_guide.md
+@@ -0,0 +1,511 @@
++# LIBERO-Pro Hybrid (Pi0.5 + LLM-in-the-loop) — Perception-Isolated Guide
++
++You are picking up the **LIBERO-Pro** evaluation track in **perception-isolated**
++mode — the only mode in this repository (the legacy oracle-state mode is not
++included here).
++
++> **Pi0.5 only does the grasp (`pi0_pick`). The LLM (you) handles every motion
++> (`move_to`), every release, sequencing, retries — and you do not get GT object
++> coordinates. You localize objects yourself from the depth + camera calibration
++> the runtime dumps each step.**
++
++This document layers on the base playbook. Read it first:
++
++- [`strict_hybrid_guide.md`](./strict_hybrid_guide.md) — the perception protocol:
++  back-projection localization, the perception artifacts
++  (`agentview_high.png`, `agentview_world_high.npz`, and
++  `agentview_metadata.json`),
++  the primitive vocabulary, the Rules (0/1/2/4/5), and the `strict_perception`
++  audit format. **This is the source of truth for *how you localize*.**
++- **This file** — LIBERO-Pro–specific setup, the four perturbation axes, the Pi0
++  fullshot baseline, the frame split, and how perception isolation changes the
++  P2-swap story.
++
++> Your task comes from the initial `view_env_state` result's `task_language`;
++> the BDDL is FORBIDDEN.
++> Read the authoritative instruction (the BDDL `:language` tag, coord-free) that
++> the runtime injects and obey it verbatim. Do **not** scrape the BDDL or import
++> the benchmark: that is error-prone (wrong task-map index → wrong task) and a
++> perception-isolation breach (the `:init` block holds the GT coordinates this
++> mode withholds). For swap fixtures, localize them **visually** (§3.5), never
++> from `:init`. You never hand-roll projection math — `back_project` applies
++> `K⁻¹` + the cam→world extrinsic and returns the surface `world_xyz` under a
++> pixel; just use it.
++
++Whenever this guide says "see the perception protocol" or "the localization
++snippet", it means `strict_hybrid_guide.md`. **Every rule there applies here**;
++this guide only *adds* PRO constraints and tooling. Runner contract: call the
++structured MCP tools (the runner owns the env server — do not start/stop it, and
++issue no file-based commands); it is a single-episode run — no `reset`/`exit`,
++recover in place or write an honest failure audit and `finish`.
++
++## 0. What's different from oracle PRO mode (read this first)
++
++| | oracle mode (not in this repo) | **perception (this guide)** |
++|---|---|---|
++| how launched | oracle-state run | `rpent/cli/main.py --libero-type pro` (or `LIBERO_TYPE=pro`); perception artifacts always dumped, coords withheld |
++| returned `state` objects | full `objects:{name:[x,y,z]}` | **`object_names:[…]` only — NO coords** |
++| how you learn the task | env prompt / scrape BDDL | **initial `task_language` returned by `view_env_state`** (authoritative `:language`, coord-free) — never read the BDDL |
++| extra obs artifacts | agentview RGB only | **logical agentview/wrist image, depth, world-map, and metadata keys, including `agentview_high.png` and `wrist_high.png`** — geometry consumed through `back_project` |
++| cameras | agentview only | **agentview (fixed, ~1m → ±8-13cm) + eye-in-hand wrist (moves with gripper, ±1-2cm when <20cm to target)** — see §3.6 |
++| how P2 swap is solved | read swapped coords from oracle state | **localize the swapped objects by `back_project`** |
++| how a swapped *fixture* site is found | read the swap BDDL `:init` block | **localize the fixture visually** (see §3.5) |
++| run budget | short | **larger** — perception localization + manipulation is slower (raise `--max-turns` / `--planner-timeout-s`) |
++| audit `regime` | `strict` | `strict_perception` |
++| which image you pick pixels in | agentview RGB | `agentview_high.png` (or `agentview.png` at low resolution) for **pixel-picking**; never use `agentview_policy.png` for back-projection |
++
++**The single most important conceptual shift.** In oracle PRO mode the headline
++is "the hybrid beats Pi0 on P2 because it reads the *swapped* coordinates straight
++out of oracle state, while Pi0 is prompt-/memory-blind." In **perception**
++mode there are no coordinates to read — so the hybrid's P2 win now comes from
++**seeing where the object is and back-projecting it**. This is a *stronger* claim
++(no oracle state at all), and it is the whole point of running PRO in perception
++mode: P1 (Task) is still won by reading the *language*; P2 (Position) is now won by
++*perception*, not by an oracle.
++
++## 1. Why LIBERO-Pro
++
++LIBERO-Pro
++([paper](https://arxiv.org/pdf/2510.03827), [repo](https://github.com/Zxy-MLlab/LIBERO-PRO))
++perturbs each base task along five axes; all end-to-end VLAs (OpenVLA / Pi0 /
++Pi0.5 / UniVLA) collapse on the two strongest:
++
++| Axis | Suffix | Paper column | What changes | Headline result |
++|---|---|---|---|---|
++| **Task** | `_task` | **P1** | Instruction + goal predicate inverted | All VLAs ≈ 0.0 |
++| **Position** | `_swap` | **P2** | Object **and fixture** initial positions swapped | All VLAs 0.0–0.4 |
++| Semantic | `_lan` | — | Instruction paraphrased; goal unchanged | VLAs handle (memorize visual) |
++| Object | `_object` | — | Object appearance / colour / scale | VLA visual policy stressed |
++| Environment | `_environment` | — | Table / scene swapped | Visual policy stressed |
++
++The agentic hybrid wins on **P1 and P2** by routing the language channel and the
++*perceived* spatial-state channel through the LLM. Object and Environment
++perturbations enter through the Pi0 vision channel and the hybrid inherits the
++VLA's weakness there — declare that upfront, don't oversell. **In perception
++mode, the Object/Environment axes also stress your own localization** (a
++recolored or rescaled object is harder to pixel-pick), so lean on the
++multi-pixel-median tip from the perception protocol.
++
++## 2. Setup (do these once on a fresh checkout)
++
++Run the idempotent installer from the repo root:
++
++```bash
++bash scripts/install_libero_pro_plus.sh
++```
++
++It does all four steps below: the liberopro editable install, applies the
++benchmark-registration patch, syncs the authoritative HF dataset snapshot, and
++verifies with the `get_benchmark(...).get_task(0).language` check. The perception
++observables (depth + both cameras + hi-res) are unconditional once the runner
++launches with `--libero-type pro`; there is nothing perception-specific to
++install beyond the PRO setup itself.
++
++### 2.1. LIBERO-PRO repo
++
++Cloned at `${LIBERO_PRO_PATH:-/path/to/LIBERO-PRO}/` from
++`https://github.com/RLinf/LIBERO-PRO.git` and installed editable into the openpi
++venv:
++
++```bash
++python -m pip show liberopro
++# Name: liberopro  Version: 0.1.0  Location: ${LIBERO_PRO_PATH:-/path/to/LIBERO-PRO}
++```
++
++### 2.2. Apply the benchmark-registration patch
++
++The upstream `__init__.py` does **not** expose the 16 perturbation suites through
++`get_benchmark()`. Our patch
++[`scripts/liberopro_register_perturbations.patch`](../../../../scripts/liberopro_register_perturbations.patch)
++adds them and overrides `Task.language` to read each BDDL's actual `:language`
++tag (so the perturbed instruction reaches Pi0 / hybrid).
++
++```bash
++cd ${LIBERO_PRO_PATH:-/path/to/LIBERO-PRO}
++git apply <repo-root>/scripts/liberopro_register_perturbations.patch
++```
++
++If already applied (likely), `git status -s` shows clean. If you reinstall
++liberopro, re-apply.
++
++### 2.3. Huggingface dataset (authoritative)
++
++The LIBERO-PRO git repo ships **incomplete / broken** init files for several
++perturbation suites (e.g. `libero_spatial_swap` has 0 BDDLs; some
++`libero_spatial_task` `.pruned_init` files are 0 bytes). Treat the git repo as
++unreliable for perturbation data. The full, correct set lives on Huggingface
++([`zhouxueyang/LIBERO-Pro`](https://huggingface.co/datasets/zhouxueyang/LIBERO-Pro)),
++persisted locally at:
++
++```
++${LIBEROPRO_DATASET_PATH:-/path/to/liberopro_hf}/
++├── bddl_files/                    16 perturbation suites, 10 BDDLs each
++└── init_files/                    16 perturbation suites, 10 init files each
++```
++
++Covers `{libero_spatial, libero_object, libero_goal, libero_10} × {swap, task,
++lan, object}`. The installer syncs this into the liberopro install (overwriting
++the broken upstream files); if the persistent copy is gone, re-download with:
++
++```bash
++python -c "
++from huggingface_hub import snapshot_download
++snapshot_download(repo_id='zhouxueyang/LIBERO-Pro', repo_type='dataset',
++                  local_dir='${LIBEROPRO_DATASET_PATH:-/path/to/liberopro_hf}',
++                  allow_patterns=['bddl_files/**','init_files/**'])"
++```
++
++### 2.4. Verify
++
++```bash
++LIBERO_TYPE=pro python -c "
++import liberopro.liberopro.benchmark as bench
++for n in ['libero_spatial_task','libero_spatial_swap','libero_spatial_lan']:
++    b = bench.get_benchmark(n)(); t = b.get_task(0)
++    print(f'{n} t0: {t.language!r}  trials={len(b.get_task_init_states(0))}')"
++```
++
++Expected:
++```
++libero_spatial_task t0: 'Pick the akita black bowl not between the plate and the ramekin and place it on the plate'  trials=50
++libero_spatial_swap t0: 'Pick the akita black bowl between the plate and the ramekin and place it on the plate'  trials=50
++libero_spatial_lan  t0: 'lift the black bowl between the plate and ramekin and set it on the plate'  trials=50
++```
++
++## 3. PRO-specific environment gotchas
++
++Everything in `strict_hybrid_guide.md` applies. The following are **additional**
++PRO constraints (most live in detail at [`env_calibration.md`](./env_calibration.md)).
++
++### 3.1. Three scene frames, picked per-task
++
++PRO scenes use one of three table fixtures; the eef home z differs by up to
++~0.9 m.
++
++| Fixture | eef home z | Table top z | xy reachable | Where |
++|---|---|---|---|---|
++| `living_room_table` | ≈ 0.68 | ≈ 0.43 | `(x∈±0.30, y∈±0.30)` | basket / plate / pudding |
++| `kitchen_table` | ≈ 1.17 | ≈ 0.90 | `(x∈±0.30, y∈±0.30)` | stove / cabinet / drawer / microwave |
++| `object` (low table) | ≈ 0.26 | ≈ 0.0 | `(x∈±0.30, y∈±0.30)` | `libero_object` grocery-into-basket |
++
++**Mandatory check at session start: read `state.robot0_eef_pos[2]` from
++`view_env_state({"step": 0})`.** ≈ 0.68 → LIVING_ROOM; ≈ 1.17 → KITCHEN;
++≈ 0.26 → OBJECT. Pick `pre_pos_z` / `carry_z` / `release_z` accordingly (per-item
++OBJECT-frame altitudes are in
++`resources/libero/memory/project_libero_object_pro_done.md`). Sending a
++wrong-frame z (e.g. KITCHEN coordinates while the env is in LIVING_ROOM frame)
++crashes the env worker (EOFError, silent state loss).
++
++> **Perception note.** This proprioceptive z is *not* an object coordinate — it's
++> the robot's own pose, which the returned `state` still gives you in perception mode.
++> Reading it to pick the frame is fine. It also doubles as a free depth sanity
++> check: your back-projected table z should sit ≈0.25 m below eef home z (≈0.43 in
++> LIVING_ROOM, ≈0.90 in KITCHEN). If a back-projection lands far from that, you
++> picked a wrong pixel.
++
++For `libero_spatial_*` you are always in **KITCHEN frame**. Standard heights:
++
++```
++pre_pos_z = 1.05   # ~7 cm above objects at z≈0.97
++carry_z   = 1.10   # safe traversal, well under upper limit 1.15
++release_z = 1.01   # ~7 cm above plate top at z≈0.90
++```
++
++These are *altitude* knobs (robot-frame), not object positions — you still derive
++the object's **xy** by `back_project` every time.
++
++### 3.2. xy single-step ±0.30 cap
++
++OSC flips IK branches if you command `|x|>0.30` or `|y|>0.30` in a single
++`move_to` (the eef lands in the wrong half-space and corrupts the run). **Never
++command beyond ±0.30 in a single move** — split into carry-z waypoints. (Detail
++in `env_calibration.md`.)
++
++### 3.3. Slow long-distance carry for swap variants
++
++P2 swap can move a large object 15 cm across the table. `step_clip=0.025` lets it
++slip in the gripper and the object ends up centimetres off target. Mitigation
++(proven on `_swap` t0, carries over directly):
++
++- `carry_z = 1.15` (higher than usual 1.10)
++- `step_clip = 0.020` (slower)
++- **Re-localize mid-travel** instead of trusting a cached `object_xyz - eef_xyz`
++  offset: inspect `agentview_high.png` mid-carry and call `back_project` on the
++  carried object's pixel; if the
++  perceived offset drifted >5 mm from post-pick, re-pre-position and re-`pi0_pick`.
++
++### 3.4. Task language is from BDDL, not filename
++
++After the patch, `get_task(i).language` returns the perturbed `:language` tag, and
++the env passes it to Pi0 as the prompt (surfaced as top-level `task_language`
++in each returned state view). For `_task` and `_lan` this is the perturbed
++instruction. **Don't override it** — falsifying the VLA's prompt-blindness is the
++point. You read the same language to decide *which* object to localize and place.
++
++### 3.5. ⚠ Swap moves FIXTURES too — and you must localize them visually
++
++This is the biggest perception-mode trap, and it is **specific to `_swap`**. The
++P2 perturbation does not only swap loose objects; for `libero_goal_swap` it swaps
++entire **fixtures** (stove ↔ cabinet ↔ wine_rack), so a goal predicate like
++`On(bowl, flat_stove_1_cook_region)` now points at wherever the *stove* was
++relocated to, and there are no coordinates in the returned `state`. See
++`resources/libero/memory/feedback_swap_perturbs_fixtures.md`.
++
++In **oracle** mode the documented fix is to read the swap BDDL `:init` block and
++recompute the fixture site's world coordinates. **That is forbidden here** — the
++`:init` block is ground-truth geometry. In **perception** mode you instead:
++
++1. Identify the target fixture by name from the (perturbed) task language and
++   `state.object_names`.
++2. **Localize the fixture's predicate site visually** in
++  `agentview_high.png`: pick pixels on the stove's cook region /
++   cabinet top surface / rack top shelf, then `back_project` (sample 3–5 pixels,
++   median the xy — fixtures are large and the surface you want is the *placement*
++   surface, not the nearest edge).
++3. Carry target xy = perceived site xy; descend to the perceived site z + a small
++   clearance, `release`, then **retreat with gripper open** — the predicate often
++   fires *during* the settle, not at the release step itself.
++
++So the swap-fixture problem becomes "find the fixture in the image" rather than
++"read where the BDDL put it." Loose-object swaps (e.g. `libero_spatial_swap`,
++where only bowls/plates move) are simpler: just localize each object by
++`back_project` as usual; their new positions fall straight out of the depth.
++
++### 3.6. Two cameras — agentview = IDENTITY, wrist = GEOMETRY
++
++Do **not** restate the two-camera protocol here — the strict guide's **First-step
++perception protocol** is the source of truth: `agentview.png` / `agentview_high.png` is the
++semantic identity authority (decides *which* object/surface satisfies the task
++language + relation); `wrist.png` / `wrist_high.png` refines geometry for the *same* candidate
++(accept only within ~3–5 cm of the agentview anchor, never average, basket/cavity
++excepted). Both maps share one world frame, read via
++`back_project({"camera":"wrist"})`; the optional `segment` honours both cameras
++(`{"camera":"agentview"|"wrist"}`, `min_score` default 0.2, or `point:[row,col]`).
++
++**PRO implication:** `_swap` (and `_task`) can *invert* target or destination
++semantics, so **never reuse base-task or recipe coordinates** — the object
++satisfying the relation may now sit where the base task never put it. Let
++agentview decide *what*; the near-vertical wrist is BAD at identity (locks onto
++look-alikes) and only refines *where*.
++
++### 3.6c. Mandatory pre-task perception pass
++
++Also owned by the strict guide's First-step perception protocol: before ANY
++pick/place, build the localization table (one row per task-relevant entity) and
++pass the FINAL READY CHECK. **PRO implication:** in single-attempt mode a
++wrong-target first grab is unrecoverable, and under `_swap` the "right" target is
++exactly the one you'd get wrong by habit — so localizing all entities up front is
++cheap insurance, not optional.
++
++### 3.6b. Hi-res perception channel (1024×1024)
++
++Also owned by the strict guide's Hi-res perception channel section (1024×1024
++pairs each step; prefer the hi image for identification; `back_project` defaults
++`resolution="high"`; never mix pixel grids). **PRO implication:** hi-res fixes
++*which* object you point at — decisive for the recolored/rescaled Object axis and
++for telling swapped same-shape groceries apart — but does NOT change metric
++accuracy or replace the wrist coarse→fine refinement. **Identity caveat:** SAM3
++gives two same-shaped, different-brand objects the SAME category (it labelled the
++tomato-sauce and alphabet-soup cans identically) — use its mask only as a category
++candidate, then READ the label yourself in the hi-res crop to assign identity;
++never let SAM3's category settle a brand choice.
++
++## 4. The four-cell experiment per (base task, seed)
++
++For each base task you claim coverage on, generate four runs — every run is a
++perception cell:
++
++| Suite | Variant | Perception-mode expectation |
++|---|---|---|
++| `libero_spatial`        | base sanity | Pi0 and hybrid both pass |
++| `libero_spatial_task`   | **P1 Task** | Pi0 ✗ (picks base target); hybrid ✓ (LLM flips target from instruction, then localizes it) |
++| `libero_spatial_swap`   | **P2 Position** | Pi0 mixed; hybrid ✓ — **by localizing the swapped object/fixture from depth, not from state** |
++| `libero_spatial_lan`    | Semantic | Both pass (paraphrase invariant) |
++
++Replace `spatial` with `object`, `goal`, or `10` for the other base suites.
++
++### 4.1. Hybrid run — the MCP runner
++
++Launch a cell with the CLI; the runner owns `env_server.py`, exposes the
++structured tools, and runs single-attempt:
++
++```bash
++python rpent/cli/main.py --robot libero --suite <suite> --task <n> --seed <k> \
++    --libero-type pro --planner claude_code --model claude-opus-4-8
++
++# e.g. --suite libero_spatial_task 0 (P1) · libero_spatial_swap 0 (P2) ·
++#      libero_goal_swap 2 (P2 fixture swap) · libero_10_task 5 (long horizon)
++```
++
++`--libero-type pro` may be given as `LIBERO_TYPE=pro` instead.
++
++Run files land in the run's `output_dir` (`output_dir` and `recipe_tag` arrive in
++your first message); a solved run needs no file from you:
++
++```
++{output_dir}/{recipe_tag}.json           <- only for an unsolved episode (write_text_file)
++{output_dir}/recipe_{recipe_tag}.jsonl   <- exported automatically by the runner after finish
++```
++
++Do NOT write into `resources/libero/results_*_pert/` — that tree is a **read-only
++seed-0 reference corpus**, not a write target.
++
++### 4.2. Environment server is runner-owned
++
++There is no manual server to launch and no REPL to drive: the MCP runner starts,
++manages, and tears down `env_server.py` for you and blocks each tool call until
++the next state record is dumped. Do not start, stop, or background it, and
++do not poll for readiness.
++
++### 4.3. Pi0 fullshot baseline
++
++The baseline is Pi0.5 driving the task end-to-end with the runtime's own
++(perturbed) `task_language`. There is **no standalone baseline CLI in this repo**;
++the numbers to compare against are the recorded full-shot results (the team's
++`SUCCESS_RATES` table). **Do not invent a `pi0_baseline.py` path.**
++
++Pi0 never sees object coords in either mode, so there is no perception variant of
++the baseline. Expected behavior:
++
++- **P1 (task):** Pi0 "succeeds at the wrong task" — it picks the *base*-task
++  target object, places it on the plate, and `terminated=False` because the
++  goal predicate names a different object. This is exactly the gap the hybrid
++  closes.
++- **P2 (position):** Pi0 picks / places at the *base* (un-swapped) location.
++
++### 4.4. Audit JSON (unsolved episode only) — PRO + perception fields
++
++A solved episode writes no audit: when top-level `terminated == true`,
++call `finish({"status":"success","summary":"…"})` as your next action, with a short,
++truthful summary. Do not read or write any audit, recipe, memory, or prior-run file to
++wrap up, and do not wait for this run's recipe: the runner exports the recipe
++(`{output_dir}/recipe_{recipe_tag}.jsonl`) and saves the transcript itself after `finish`.
++
++For an unsolved episode, start from the `strict_perception` audit schema in the
++perception protocol, and add the PRO fields:
++
++```jsonc
++{
++  "suite": "libero_spatial_swap",
++  "task_id": 0,
++  "seed": 0,
++  "regime": "strict_perception",
++  "perturbation_type": "swap (P2 Position perturbation)",
++  "perturbed_task_language": "<actual task_language returned by view_env_state(step=0)>",
++  "perturbation_semantics": "<what swapped — objects and/or fixtures>",
++  "expected_baseline_behavior": "<predicted Pi0 failure: e.g. picks base location>",
++  "strategy_notes": "HOW you localized — which pixel(s) in agentview_high.png, back-projected world xyz; for swap, how you found the relocated object/fixture",
++  "pick_result": { /* the pi0_pick step's result */ },
++  "final_state": { /* latest view_env_state result's `state` field */ },
++  "terminated": false
++}
++```
++
++`strategy_notes` **must** describe the localization (pixel → `back_project` →
++world xyz). For swap cells, explicitly note that the relocated object/fixture was
++found by perception, not by reading coords. If unrecoverable after honest
++exploration, write `terminated: false` with what you tried and which step
++failed — never warp (teleport primitives are deleted; see Rule 4 in the
++perception protocol). Write the audit with `write_text_file` to
++`{output_dir}/{recipe_tag}.json`, then call `finish`.
++
++## 5. Perception-protocol rules — PRO clarifications
++
++- **Rule 0 (use images for reasoning).** Even more critical under PRO: P2 swap can
++  move a large object/fixture clear across the table, and you have *no*
++  coordinates to fall back on. `agentview_high.png` plus `back_project` are your
++  spatial truth — inspect the embedded image and describe the scene before deciding
++  targets.
++- **Rule 1 (no `pi0_end_to_end`).** Pi0 does the grasp via `pi0_pick`; the LLM
++  scripts every motion + release. Under PRO this is doubly important — handing
++  back to Pi0 means handing back to the prompt-blind / memorized-place habit you
++  are trying to falsify.
++- **Rule 2 (single-episode current run).** This is a one-shot eval: do not call
++  `reset` or `exit`. Recover *within* the episode when safe (re-localize,
++  re-pre-position, re-`pi0_pick`, walk the prompt ladder,
++  `rotate_pitch`/`move_pose`); otherwise write an honest stuck/failure audit and
++  `finish`. `_swap` typically needs an in-episode retry — document it.
++- **Rule 4 (no teleport).** `set_object_pose`, `articulate_to`, `js_move_to`,
++  `carry_object` are deleted. A goal past OSC reach with no physical approach →
++  honest `terminated:false`.
++- **Rule 5 (assume solvable).** A localization that moves the gripper into thin
++  air means you picked a wrong pixel (a reflection, a rim, a decoy object under
++  the Object perturbation), not that the cell is unreachable. Re-look, re-pick,
++  re-`back_project` before concluding failure.
++
++## 6. Existing corpus
++
++```
++robots/libero/guides/
++├── pro_hybrid_guide.md                 <- this file
++├── strict_hybrid_guide.md              <- perception protocol + Rules (source of truth)
++└── env_calibration.md                  <- OSC frame bounds + safe altitudes
++scripts/
++└── liberopro_register_perturbations.patch
++resources/libero/memory/                <- MEMORY.md index + feedback_*/project_* notes
++resources/libero/results_spatial_pert/  <- read-only seed-0 reference corpus
++resources/libero/results_{object,goal,10}_pert/   <- same, other suites (seed-0)
++```
++
++Before you start, **read the auto-memory**: `resources/libero/memory/MEMORY.md`
++(one-line hooks, auto-injected via CLAUDE.md). For perception PRO cells always
++open `feedback_no_teleport_rule.md` and — for any `_swap` cell —
++`feedback_swap_perturbs_fixtures.md` (what swaps, and why you re-find the
++relocated fixture visually). For bowl→plate spatial tasks also read
++`feedback_bowl_eef_y_offset.md`; for cluttered picks, `feedback_pi0_pick_full_prompt.md`;
++after two failed retries, `feedback_failure_forensics.md`. The
++`resources/libero/results_*_pert/` recipes are **inputs** (technique priors) —
++consult them for prompt ladders, staging, and target zones, but never reuse their
++coordinates (re-derive every xyz from THIS scene) and never write there.
++
++## 7. What to do next (priority order)
++
++1. **Extend spatial to all 10 tasks at seed 0**, four perception cells each
++   (base / `_task` / `_swap` / `_lan`). For hybrid runs, use the seed-0 reference
++   recipes in `resources/libero/results_spatial_pert/` as *technique* starting
++   points — the pick step is usually identical; the place target changes for
++   `_swap`, the target object changes for `_task`. Never reuse their coordinates.
++2. **Scale to seeds beyond 0** (50 trials per task). Recipes must re-localize per
++   scene; a perception recipe is *data-flow* (perceive → plan → act), never
++   hard-coded xyz.
++3. **Replicate on `libero_object`, `libero_goal`, `libero_10`.** Frame split
++  applies (read the initial returned `state.robot0_eef_pos[2]`). For
++   `libero_goal_swap`, apply §3.5 — localize the **swapped fixture** visually.
++4. **Aggregate into a main table** `(suite × perturbation × {Pi0, hybrid})`. The
++   headline number is the conditional: of the seeds Pi0 fails on, what fraction
++   does the *perception* hybrid solve? Because there is no oracle state anywhere in
++   the hybrid's reasoning here, this is the strongest single statistic the agentic
++   decomposition can claim.
++
++## 8. Quick reference for a brand-new session
++
++```bash
++# 1. Sanity-check the liberopro patch (perturbed language must show)
++LIBERO_TYPE=pro python -c \
++  "import liberopro.liberopro.benchmark as b; print(b.get_benchmark('libero_spatial_task')().get_task(0).language)"
++# -> must read 'Pick the akita black bowl not between ...' (the perturbed text)
++
++# 2. Read the auto-memory: resources/libero/memory/MEMORY.md
++
++# 3. Launch a perception cell (runner owns env_server; single-attempt)
++python rpent/cli/main.py --robot libero --suite libero_spatial_swap --task <N> --seed 0 \
++    --libero-type pro --planner claude_code --model claude-opus-4-8
++```
++
++Then, inside the run:
++
++4. `view_env_state({"step": 0})` → read `state.robot0_eef_pos[2]` to pick the
++  frame (§3.1). Inspect `agentview_high.png` and call
++   `view_camera_meta`. Localize the target (and, for `_swap`, the relocated
++   object/fixture) with `back_project` — run the mandatory pre-task perception pass
++   (§3.6c). Plan, then execute one structured tool at a time.
++5. Solved (top-level `terminated == true`): call `finish` directly with status
++   "success" and a short summary; the recipe `{output_dir}/recipe_{recipe_tag}.jsonl`
++   is exported automatically by the runner. Unsolved: `write_text_file` the honest
++   audit to `{output_dir}/{recipe_tag}.json` (`regime: strict_perception`) before `finish`.
++
++When in doubt about *how to localize* or a primitive, the source of truth is
++[`strict_hybrid_guide.md`](./strict_hybrid_guide.md); about *PRO setup /
++perturbation semantics*, see
++[`scripts/install_libero_pro_plus.sh`](../../../../scripts/install_libero_pro_plus.sh)
++and §2.
+diff --git a/robots/libero/guides/finish_direct/strict_hybrid_guide.md b/robots/libero/guides/finish_direct/strict_hybrid_guide.md
+new file mode 100644
+index 0000000..727549c
+--- /dev/null
++++ b/robots/libero/guides/finish_direct/strict_hybrid_guide.md
+@@ -0,0 +1,590 @@
++# Strict Hybrid LLM + Pi0.5 — Perception-Isolated Guide
++
++You are taking over a hybrid LIBERO experiment in **perception-isolated** mode
++— the only mode in this repository (the legacy oracle-state mode, where the
++state JSON carried GT object coordinates, is not included here).
++
++> **Pi0.5 only does the grasp (`pi0_pick`). The LLM (you) handles every motion
++> (`move_to`), every release, sequencing, retries — and you do not get GT
++> object coordinates. You localize objects yourself from the depth + camera
++> calibration the toolkit dumps each step.**
++
++## What's different from legacy oracle mode (read this first)
++
++| | legacy oracle mode (not in this repo) | **perception (this guide)** |
++|---|---|---|
++| how object coords are withheld | (none — full GT coords in `state`) | **the returned `state` carries `object_names` only, no coordinates** |
++| returned `state` objects | full `objects:{name:[x,y,z]}` | **`object_names:[…]` only — NO coords** |
++| how you learn the task | env prompt / BDDL | **top-level `task_language` returned by `view_env_state`** (authoritative `:language`, coord-free) — never scrape the BDDL |
++| extra obs artifacts | policy image only | **logical agentview/wrist image, depth, world-map, and metadata keys, including `agentview_high.png` and `wrist_high.png`** |
++| cameras | agentview only | **agentview (fixed, ~1m → ±8–13 cm) + eye-in-hand wrist (moves with gripper, ±1–2 cm when <20 cm to target)** — coarse→fine, see below |
++| how you get an object's xyz | read `state["objects"][name]` | **pick the object pixel, then `back_project({"row":ROW,"col":COL,"step":NN})` (K⁻¹+extrinsic already done); refine with the wrist map up close** |
++| how you confirm the grasp | GT object-lift oracle | **grasp-only, no oracle — you judge the grasp from gripper width + wrist cam (Rule 1 / 1b)** |
++| how you pick which of two identical objects | read their distinct coords | **by SPATIAL RELATION from `task_language` (elevation / left-right), never by `_1`/`_2` name** |
++| cell budget | 600 (short suites) | **1200** — perceptual localization + manipulation is slower |
++| audit `regime` | `strict` | `strict_perception` |
++
++How localization works (the core of this mode):
++
++The toolkit already back-projects EVERY pixel for you through
++`agentview_world.npz` / `agentview_world_high.npz` or
++`wrist_world.npz` / `wrist_world_high.npz` — all in the SAME world frame.
++These are logical artifact names scoped by step, not paths to construct.
++**You do NOT write back-projection math; you pick a pixel and call
++`back_project`, which selects the matching map for you.**
++
++1. Inspect `agentview_high.png` — agentview RGB **in the calibration frame**
++   (vertical-flip of the raw buffer). This is the image you pick pixels in.
++  `agentview_policy.png` is the Pi0 frame; **do not pick pixels there**.
++2. Find the target object visually → pixel `(row, col)`.
++3. Read its world xyz directly: `back_project({"row":ROW,"col":COL,"step":NN})`.
++   Sample 3–5 pixels on the object's top surface and median the returned xy
++   (robust to one mis-picked rim/edge pixel). That's the object's surface point
++   in world frame.
++
++### Hi-res perception channel (ON BY DEFAULT, 1024×1024)
++
++The toolkit records, every step, a 1024×1024 pair per camera IN ADDITION to the
++256 artifacts: `agentview_high.png` + `agentview_world_high.npz` and
++`wrist_high.png` + `wrist_world_high.npz`.
++**PREFER the hi pair for looking and identification** — a far object spans 4×
++more pixels, and package text/label art is actually legible (e.g. "Cream
++Cheese" vs "BUTTER" boxes are readable at 1024 and indistinguishable smears
++at 256). If the hi files are absent, everything below works unchanged at 256.
++
++- A hi-res pixel `(row,col)` indexes ONLY the hi-res world map (`back_project`
++  default `resolution:"high"`; float16, same world frame). Never index a 1024
++  pixel into the 256 map or vice versa — pass `resolution:"low"` only for a
++  pixel taken from a 256 image (convert by dividing/multiplying by 4 if needed).
++- The `segment` command automatically uses the hi-res frame when present
++  (its `centroid_pixel`/`box` are then in 1024 coords).
++- Metric accuracy of mask-median localization is the SAME at both resolutions
++  (the residual ~2 cm error is the surface-vs-center offset, not pixel size) —
++  the hi channel is for **identification**, not for replacing the wrist-cam
++  fine-localization protocol.
++- If a high-resolution artifact is absent, everything below works unchanged
++  with `agentview.png` or `wrist.png` and `resolution:"low"`.
++
++### Two cameras — agentview = IDENTITY, wrist = GEOMETRY
++
++**Roles are NOT symmetric (this is the core discipline, from the 80-task
++localization sweep):**
++- **agentview** (`agentview_high.png` + `agentview_world_high.npz`, ~1 m away):
++  the **semantic IDENTITY authority** — decides WHICH object/surface satisfies
++  the task language + spatial relation. At 1024 a far object spans enough pixels
++  to read labels/shape. Its metric precision is only ±8–13 cm, but identity is
++  its job, not millimetres.
++- **wrist** (`wrist_high.png` + `wrist_world_high.npz`,
++  <20 cm → ±1–2 cm): a **GEOMETRY refinement** camera for the SAME candidate
++  agentview already chose. It is near-vertical and **bad at identity** — it
++  cannot read side labels or tell duplicate/similar items apart, and in failed
++  probes it locked onto a look-alike hundreds of pixels away. **NEVER let the
++  wrist freely re-identify a non-basket target.**
++
++Protocol (non-basket objects/surfaces):
++1. **Identity (agentview)** — in `agentview_high.png` choose the target by RGB /
++   label / shape / global spatial relation; sample 3–8 pixels on it and median
++   `back_project` → the **identity anchor** (rough xy ok).
++2. **Approach** — `move_to` ~15–20 cm directly above that anchor xy (toolkit
++   re-renders both cams after every primitive).
++3. **Geometry refine (wrist)** — pick the SAME candidate's pixel in
++  `wrist_high.png`, `back_project` it with `camera:"wrist"`. **Accept
++   this corrected xy ONLY if it is within ~3–5 cm of the agentview anchor**; if
++   it jumps >5 cm, REJECT it (it hit a look-alike/background) and keep the
++   agentview xyz. The wrist may sharpen coordinates but may NOT override the
++   agentview semantic choice. Never average the two.
++- **Basket / cavity special case:** for `basket`/cavity the wrist MAY also
++  confirm/refine the true interior centre (basket failures are rim/edge bias,
++  not semantic confusion).
++
++### Mandatory pre-task perception pass — localize EVERYTHING, THEN act
++
++Before ANY pick/place, build a localization table in your reasoning — one row
++per task-relevant entity (every movable target, every destination/support/
++fixture, every relation landmark named by `task_language`), each with:
++`name_or_role · agentview_evidence (why this candidate) · agentview_pixels ·
++agentview_xyz (median back_project on hi-res) · wrist_refine
++accepted|rejected|basket_confirmed · final_xyz · uncertainty`. Do the
++**FINAL READY CHECK** (every entity has a final xyz; non-basket wrist
++refinements are spatially consistent with agentview; basket points are
++interior-centred) — only then start manipulating. Rationale: in single-attempt
++mode a **wrong-target first grab is unrecoverable** (it tips/displaces both the
++grabbed object and the target zone), so the cheap insurance is to identify all
++entities up front instead of recovering later.
++
++> The underlying math (already done for you): `cam = [(col−cx)·z/fx,
++> (row−cy)·z/fy, z]` with `z=depth[row,col]`, then `P_world =
++> extrinsic_cam2world @ [cam,1]`. You must invert `K` BEFORE the extrinsic — the
++> old `E @ [col·z, row·z, z, 1]` recipe (no `K⁻¹`) is **wrong** (metres off).
++> The agentview and wrist world-map artifacts bake in the correct
++> `K⁻¹`+extrinsic, and
++> `back_project` reads them for you — that is precisely why `back_project`
++> exists; you never write this math yourself. Forward world→pixel was verified
++> 5/5 vs GT at design time (plate Δ=6 mm). The wrist map may be all-table/null
++> early (the wrist only sees gripper + table until you move it over a target).
++
++## Before you start: READ THE AUTO-MEMORY
++
++Operating wisdom lives in the in-repo memory:
++
++```
++resources/libero/memory/MEMORY.md
++```
++
++Scan the ~30 one-line hooks. For perception cells **always** open:
++- `feedback_no_teleport_rule.md` — the deleted primitives.
++- `feedback_redo_cell_timeout_1200.md` — why the cell budget is long here.
++(The grasp is oracle-free too: there is no GT-lift oracle — you judge the grasp
++from gripper width + the wrist cam, see Rule 1 / 1b.)
++
++For bowl→plate spatial tasks always also read `feedback_bowl_eef_y_offset.md`
++(bowl-eef y-offset 4.5 cm: place at `eef_y = plate_y + 0.045`, not `plate_y`).
++
++## Rule 1 — `pi0_pick` is grasp-only (no oracle)
++
++`pi0_end_to_end` is FORBIDDEN. `pi0_pick` is for the grasp only; you script every
++`move_to` and every `release`. Use:
++
++```
++pi0_pick({
++  "prompt": "<carefully chosen prompt>",
++  "max_chunks": 20,
++  "lift_thresh": 0.05,
++  "gripper_closed_thresh": 0.06
++})
++```
++
++`pi0_pick` takes **no object-tracking / oracle argument** — it is grasp-only
++and reads NO GT object pose. Passing a name would do nothing even if you tried.
++You judge "did I grab the target?" yourself (Rule 1b). NEVER let Pi0 finish the
++place — YOU do every `move_to` and the `release`.
++
++## Rule 1b — JUDGE THE GRASP from perception, NOT from a name
++
++After a pick, decide "did I grab the target?" from two coord-free signals:
++
++- **Gripper** (`state.robot0_gripper_qpos` from the latest returned state
++  record): fingers closed but NOT fully shut (~0.01–0.05 gap) ⇒ holding an
++  object; fully closed (~0.0) ⇒ grasped air.
++- **Wrist cam**: after the lift, inspect `wrist_high.png` — the target
++  should be raised into the gripper and the spot it came from now empty (its
++  surface z jumps up by your lift distance). If needed, `back_project` wrist
++  pixels to confirm the surface z jumped.
++
++`pi0_pick`'s returned `success` (an eef-lift + gripper-closure heuristic, pure
++proprioception) is a HINT, not proof — confirm with the wrist cam before
++carrying. The only authoritative TASK-success signal is
++top-level `terminated` (the benchmark predicate), which is name-independent.
++
++## Rule 4 — NO TELEPORT primitives (physics-only)
++
++`set_object_pose`, `articulate_to`, `js_move_to`, `carry_object` are **deleted
++from the codebase**. They are not callable and are not in the tool list. If a
++goal is past OSC reach and no physical approach works, write an honest
++`terminated:false` audit — never warp.
++
++## Rule 0 — Use images for reasoning, not just JSON state
++
++After every primitive tool call, inspect the returned state and embedded images
++(the tool returns them — no separate read needed). Inspect
++`agentview_high.png` (calibration frame — the one you pick pixels in)
++and, when close to a target, `wrist_high.png`. Even more
++important here than in oracle mode: this is *the* signal you use to find
++objects.
++
++`agentview_high.png` (and its 256 counterpart `agentview.png`) is the
++calibration-frame RGB — the same scene as `agentview_policy.png`, oriented so
++that pixel coordinates align with `agentview_metadata.json`. Pick object pixels
++from these; the returned JSON `state` gives only proprioception + object names.
++
++## Rule 2 — SINGLE EPISODE, NO RESET
++
++This is a **one-shot** evaluation: you get **exactly ONE episode**. Do NOT reset
++and do NOT restart the episode. You MAY recover *within* this one episode
++(re-localize — objects may have moved; re-pre-position; re-`pi0_pick` a missed
++grasp; walk the next rung of the Pi0 prompt ladder in Rule 3; re-firm the grip;
++`rotate_pitch`/`move_pose`) — that is all one continuous attempt. But the
++instant you would want to start over, **STOP instead and write the honest audit**
++(`terminated:false`), then call `finish`. A solved task needs no audit (see
++"Ending a successful run"). Never warp; never reset.
++
++## Rule 5 — Assume every task is physically solvable
++
++Same as oracle mode. A localization that "looks right" but moves the gripper
++into thin air usually means your pixel was on a wrong surface (e.g. picked the
++bowl's reflection on the table). Re-look at `agentview_high.png`, pick a
++different pixel firmly on the target's top, re-`back_project`. Don't conclude
++"unreachable" until you've validated localization.
++
++## Rule 6 — Your task is `task_language`; the BDDL is FORBIDDEN
++
++Each state view carries a top-level **`task_language`** field — the
++authoritative task instruction (the BDDL's `:language` tag, which contains
++**no** coordinates). **Read it and obey it verbatim.** Do not infer the task
++from object names, from sibling recipes, or by guessing a `task_map` index —
++that produced *wrong-task* runs (an agent solving a task it was never assigned).
++
++> ⚠️ **Never read the BDDL files, import the benchmark, or query env object
++> poses.** The BDDL is the one place the task language *and* the `:init`
++> ground-truth coordinates live together — reading it to get the language also
++> leaks the coordinates this mode exists to withhold (a perception-isolation
++> breach; observed on several swap cells in earlier runs). You already have the
++> task from `task_language`; you get object **positions** ONLY by depth
++> back-projection. The runtime strips coords from `state` but does **not**
++> sandbox the BDDL — that discipline is on you.
++
++## Rule 7 — Ground the target by its spatial RELATION, not its name
++
++When the task names a relation ("the bowl **ON THE COOKIES BOX**", "the mug
++**LEFT OF** the plate"), the target is whichever object SATISFIES that relation
++in the scene — find it by perception. Identical objects (`akita_black_bowl_1` vs
++`_2`) carry NO perceptual difference in their names, so the name can't choose
++for you; the RELATION disambiguates:
++
++- "on the cookies box" ⇒ the bowl that is **elevated** (~0.03–0.06 m above the
++  table, on the box) — distinguish it by its higher world-z from `back_project`
++  vs the table-level bowl.
++- "left/right/front/back of X" ⇒ compare back-projected world xy to X's xy.
++
++Pick the target purely from where things ARE. (You never need to know which
++`_N` name the target is — no primitive in this mode asks for one.)
++
++## Mental model
++
++1. **The runner (`rpent/cli/main.py`) owns a long-lived env server** — Pi0.5 + a
++   single-env LIBERO sim. It launches and manages the server; you do NOT start,
++   stop, or restart it.
++2. **You call one structured MCP tool per step.** The tool BLOCKS until the
++   toolkit runs that one primitive and dumps the new step, then RETURNS the new
++  state + log + embedded images. There is no file bus and no polling — the
++  tool's return value IS your signal. Each dumped step records logical artifact
++  names such as `agentview_high.png`, `agentview_world_high.npz`,
++  `wrist_high.png`, and `wrist_world_high.npz` in that step's `artifacts` list.
++3. **You read the returned state, localize via `back_project`, decide the next
++   move, and call the next tool.**
++
++## Launch a session
++
++The runner (`rpent/cli/main.py`) launches and owns the env server (Pi0.5 + single-env
++sim) — do not start/stop it. You call MCP tools; begin by reading step 0 via
++`view_env_state({"step": 0})`.
++
++## The perception artifacts you read each step
++
++| logical artifact or field | what's in it |
++|---|---|
++| `view_env_state` result | `step`, top-level `task_language`, `terminated`, `truncated`, `state.{robot0_eef_pos, robot0_eef_quat, robot0_gripper_qpos, object_names}`, `artifacts`, and nested `log.{command,result,elapsed_s}`. **No object coordinates.** Step `-1` selects latest. |
++| `agentview_policy.png` | RGB in Pi0 frame. *Do not pick pixels here for back-projection.* |
++| `agentview.png` | 256×256 agentview RGB in **calibration frame**. Pick object pixels HERE only with `back_project(..., resolution:"low")`. |
++| `agentview_high.png` | **HI-RES 1024×1024** agentview RGB, calibration frame. **PREFER this for looking / identification**; `back_project` defaults to `resolution:"high"`. |
++| `agentview_depth.npz` | Losslessly compressed 256×256 agentview metric depth (m), aligned with `agentview.png`. Consume through `back_project`. |
++| `agentview_world.npz` / `agentview_world_high.npz` | Losslessly compressed, precomputed agentview world xyz per low/high-resolution pixel. Prefer `back_project`; do not open them manually. |
++| `wrist.png` / `wrist_high.png` | **Wrist (eye-in-hand) RGB**, calibration frame. Moves with the gripper. |
++| `wrist_depth.npz` | Losslessly compressed wrist metric depth (m), aligned with `wrist.png`. |
++| `wrist_world.npz` / `wrist_world_high.npz` | Losslessly compressed, precomputed wrist world xyz per low/high-resolution pixel in the SAME world frame as agentview. May be all-table until you move over the target. |
++| `wrist_metadata.json` | Wrist intrinsics + extrinsic **for THAT step only**. Read via `view_camera_meta({"camera":"wrist","step":NN})`. |
++| `agentview_metadata.json` | Agentview intrinsics, cam-to-world extrinsic, depth range, and projection notes. Read via `view_camera_meta({"camera":"agentview","step":NN})`. |
++| `segment_XX.json` | Per-step segment record named by the returned `segment_artifact`; includes mode, camera, source step, score, box, centroid, and `world_xyz`. |
++| `segment_overlay_XX.png` | Per-step overlay named by `overlay_artifact` and embedded by a successful `segment` result for visual confirmation. |
++
++The command, result, and `elapsed_s` are returned under `log`; there is no
++separate per-step log file to read.
++
++## Localization with `back_project` (coarse agentview → fine wrist)
++
++You index the precomputed map through `back_project` — no K⁻¹ math. Coarse
++(agentview) then, once the gripper is parked over the target, fine (wrist):
++
++```
++# COARSE: agentview hi-res (default resolution:"high") — choose which object / rough xy
++back_project({"row": ROW, "col": COL, "step": NN})
++
++# FINE: wrist — after move_to ~15-20cm above the target, pick its pixel in
++# wrist_high.png and back_project it (±1-2cm; refines the SAME candidate).
++back_project({"row": ROW, "col": COL, "step": NN, "camera": "wrist"})
++```
++
++(Pass `"resolution":"low"` only when `ROW,COL` came from a 256 image.)
++
++Tips:
++
++- Sample 3–5 pixels on the object (centre + a couple of edge pixels) and
++  median the back-projected xy — robust to a single mis-picked pixel. Avoid
++  pixels on the thin rim/edge or the gap to the table (those index a
++  background/edge depth and give a world point metres away).
++- The returned point is the **visible surface** under your chosen pixel.
++  For a flat object (plate, basket) that surface ≈ the place target. For a
++  bowl/bottle, the surface is the top of the object; the rim's xy is what
++  you want for `release`, not the grasp's eef_y (apply
++  `feedback_bowl_eef_y_offset` — bowl `eef_y_target = perceived_plate_y + 0.045`).
++- For the **table z** (when you need a known floor to compare against),
++  `back_project` a pixel on bare table near the object.
++
++## The command vocabulary
++
++Call one structured tool per step. The full primitive set (only the *control
++signals* are listed here) — every one blocks until the step is dumped and
++returns the new state, log, artifact names, and embedded images:
++
++```jsonc
++// === physics-only primitives (the entire allowed set) =====================
++
++// Scripted EEF servo. action_scale=0.05 is the env's units; step_clip caps
++// per-step Δxyz (m) BEFORE division by action_scale — smaller = slower.
++move_to({"xyz": [x, y, z], "gripper": -1,
++         "tol": 0.012, "step_clip": 0.025, "max_steps": 80,
++         "action_scale": 0.05, "target_yaw": null})   // gripper: -1 open, +1 close
++
++// Pi0.5 closed-loop pick. Grasp-only — no oracle/tracking arg (Rule 1).
++// You judge the grasp from gripper width + wrist cam (Rule 1b).
++pi0_pick({"prompt": "pick up the X", "max_chunks": 20,
++          "lift_thresh": 0.05, "gripper_closed_thresh": 0.06})
++
++// Pi0.5 for a contact skill (knob turn, drawer/door open-close — rare here).
++// success mirrors terminated only; inspect image/state for intermediates.
++pi0_doubled({"prompt": "turn off the stove", "max_chunks": 20})
++
++// Open gripper to place. Triggers libero termination if the On/In predicate met.
++release({"max_steps": 20})
++
++// Hold pose + drive gripper. Use to firm a grip mid-carry.
++set_gripper({"gripper": 1, "steps": 5})   // -1 open, +1 close
++
++// Wrist yaw (world-z). Provide target_yaw (absolute) OR delta_yaw (relative).
++rotate_wrist({"target_yaw": 0.0, "gripper": 1,
++              "max_steps": 40, "tol": 0.02, "step_clip": 0.10})
++
++// Tilt eef pitch (axis-angle X). Cavity entry / micro-aiming. target_pitch OR
++// delta_pitch. Use before threading a narrow opening whose face normal is ±y.
++rotate_pitch({"target_pitch": 0.9, "gripper": 1,
++              "max_steps": 40, "tol": 0.02, "step_clip": 0.10})
++
++// Co-vary xyz + pitch + yaw — threads cabinet-front IK singularity that move_to
++// walls at. gripper defaults to -1 (OPEN) — pass gripper:1 while holding.
++move_pose({"xyz": [x, y, z], "target_pitch": 0.0, "target_yaw": 0.0,
++           "gripper": 1, "step_clip": 0.02, "pitch_step": 0.08, "yaw_step": 0.08,
++           "tol": 0.012, "ori_tol": 0.05, "max_steps": 150})
++
++// SAM3-grounded localization — does NOT move the robot and does NOT
++// replace manual back-projection. Segments the most-recent dumped image for the
++// prompt, back-projects the mask through the matching world map, and writes
++// segment_XX.json {score, box, centroid_pixel, world_xyz (robust MEDIAN over
++// the whole mask), n_pixels} + segment_overlay_XX.png. Read world_xyz
++// directly instead of eyeballing a pixel. camera "wrist" uses the wrist world
++// map for fine refinement (move the eef over the target first). Pass
++// "point":[row,col] for a point prompt instead of text; prompt and point are
++// mutually exclusive. min_score default 0.2.
++// RPent manages the SAM3 service. If one call fails or finds nothing, the result is
++// an {"error":...,"fallback":...} dict — fall back to picking a pixel in
++// agentview_high.png and calling back_project.
++segment({"prompt": "the black bowl on the stove", "camera": "agentview",
++         "point": null, "min_score": 0.2})
++
++// === FORBIDDEN — DELETED FROM THE CODE — DO NOT EMIT ============
++//   set_object_pose, articulate_to, js_move_to, carry_object
++```
++
++### How to use `segment` (SAM3) — practical tips
++
++`segment` is the fastest way to localize: one call gives you a `world_xyz`
++that is a robust MEDIAN over the whole object mask (hundreds of pixels), which
++beats eyeballing 3–5 pixels. Workflow:
++
++1. Inspect `agentview_high.png`, decide the target by the task's spatial RELATION.
++2. Call `segment` with a **plain visual phrase + the relation**, then read the
++  returned `world_xyz` and embedded overlay image to confirm the mask
++   is on the right object before you move.
++3. **Two camera views — YOUR choice via the `"camera"` field** (`segment` works
++   on either; default `"agentview"`):
++   - `"camera":"agentview"` — the fixed ~1 m cam (±8–13 cm). Use it to choose
++     WHICH object (global layout / spatial relation) and get a rough xy.
++   - `"camera":"wrist"` — the eye-in-hand cam (±1–2 cm), reads the wrist world
++     map in the SAME world frame. Use it to PRECISELY localize once the gripper
++     is parked over the target. ⚠ It is null / all-table until you `move_to`
++     ~15–20 cm over the target (the wrist only sees the gripper+table before
++     that), so segment agentview first, approach, THEN segment wrist.
++   Typical coarse→fine: agentview select → `move_to` above → wrist refine → grasp.
++   You decide when the wrist refinement is worth it (small / closely-spaced /
++   identical objects benefit most; a big isolated plate may not need it).
++
++**Prompt phrasing (important — SAM3 is sensitive):**
++- ✅ Use plain colour + shape + spatial relation: `"the black bowl on the stove"`,
++  `"the white plate"`, `"the bowl on the cookies box"`.
++- ❌ Do NOT use the object's internal/brand NAME from `object_names`/BDDL:
++  `"the akita black bowl"` scores ~0.03 (no detection) because SAM3 can't ground
++  "akita"; the same object as `"the black bowl on the stove"` scores ~0.76. Strip
++  proper nouns (`akita`, `glazed_rim_porcelain_…`) — say what it *looks like*.
++- For two identical objects, the relation in the prompt (`…on the stove`,
++  `…left of the plate`) usually steers SAM3 to the right instance; verify via the
++  overlay and the world-z (an object *on* a fixture has a higher z than a
++  table-level twin). The two-camera relation protocol still applies when SAM3
++  can't disambiguate from text alone.
++- If `segment` returns `{"error":...}` (low score / service down), walk the
++  prompt (drop the brand word, simplify, add the relation) or fall back to
++  manual pixel → `back_project`.
++
++## The strict-hybrid recipe (perception variant)
++
++A typical bowl→plate cell looks like:
++
++1. `view_env_state({"step": 0})`; inspect `task_language`,
++   `agentview_high.png`, and call `view_camera_meta` if needed.
++2. Identify the target by the task's spatial RELATION, not its name (Rule 7).
++3. Localize it — pick its pixel in `agentview_high.png`,
++   `back_project({"row":ROW,"col":COL,"step":0})` (coarse). Refine with the
++   wrist cam after pre-positioning (fine).
++4. **Pre-position** ~15–20 cm above it: `move_to([obj_x, obj_y, carry_z])`,
++   gripper open. Re-`back_project` a wrist pixel here and correct the xy before
++   grasping.
++5. `pi0_pick` with the right prompt (start "pick up the {object}", escalate per
++   the Pi0 ladder — see below). Confirm the grasp via gripper + wrist (Rule 1b).
++6. `set_gripper({"gripper":1,"steps":5})` to firm the grip.
++7. Localize the placement region (basket / plate / drawer slot) the same way.
++8. `move_to([place_x, place_y, carry_z])` to traverse at constant height.
++9. Optionally descend `move_to([place_x, place_y, place_z])`.
++10. `release` — predicate (`On`/`In`) checks → `terminated=True` if hit.
++11. Light retreat (`move_to` upward) so the next step's image is clean.
++
++> **Predicate fire timing.** Most LIBERO `On(X, Y)` predicates fire on
++> `release` if `X` is above `Y`'s region. `In(X, container)` needs `X` to
++> have actually entered the container's volume before release. If a release
++> fires `term=False` but the object is on top of the right region, descend
++> 1–2 cm more and re-`release`.
++
++## Pi0 prompt ladder (Rule 3 — Pi0 IS the delivery service)
++
++Try in order; each rung uses a slightly more specific prompt or a re-pre-pos.
++
++1. `"pick up the {object}"` — generic sub-instruction.
++2. The full `task_language` verbatim (e.g. `"Pick the akita black bowl on the
++   cookies box and place it on the plate"`).
++3. Add a spatial qualifier (`"…on the wooden cabinet"`, `"…next to the
++   basket"`).
++4. Re-pre-position 5 cm lower or shifted, then retry rung 2 or 3.
++
++Empirically Pi0 sometimes needs the **full prompt with the spatial
++qualifier** for elevated picks (stove, cabinet-top, drawer). See
++`feedback_pi0_pick_full_prompt.md` and the prompt-ladder note in MEMORY.
++
++## Key hyperparameters
++
++- Single-step `xyz` within ±0.30 m of current eef or OSC flips IK. Split
++  long traversals into 2–3 carry-z waypoints.
++- `lift_thresh`: 0.05 (flat/stable) / 0.08 (slippery tall bottles).
++- `step_clip`: 0.025 (empty / box) / 0.015 (cans) / 0.012 (tall bottles).
++- Frame z (from `state.robot0_eef_pos[2]` at step 00):
++  ≈ 0.68 → LIVING_ROOM, ≈ 1.17 → KITCHEN, ≈ 0.26 → OBJECT.
++- BOWL: `eef_y_target = perceived_plate_y + 0.045` (bowl-eef y-offset).
++- TALL BOTTLES: carry at `z=0.30`, release without descending.
++- Approach high-then-vertical; recover by re-`pi0_pick`, not by hovering.
++
++## Reading state
++
++After every primitive tool call, the return value already carries the new
++`state`, nested `log.{command,result,elapsed_s}`, artifact names, and embedded
++images —
++you do **not** need a separate read. When you need an older step, call
++`view_env_state({"step": NN})` (use `step: -1` for the latest):
++
++1. Check `log.result.success`, `log.result.final_dist_m`,
++  `log.result.peak_lift_m`, etc.
++2. Inspect the embedded `agentview_high.png` image → visual confirmation; pick
++   pixels for any new localization.
++3. Check `state.robot0_eef_pos`, `state.robot0_gripper_qpos`, and top-level
++  `terminated` in the returned view.
++
++You **do not** open the depth maps yourself — feed a pixel to `back_project`.
++Don't call `view_env_state` immediately after a primitive that already
++returned the new state.
++
++## Common failure modes
++
++- **Pick missed (gripper closed empty).** `log.result.peak_lift_m` <
++  `lift_thresh`, `log.result.min_gripper_opening` ≈ 0. Re-pre-position 1–2 cm
++  lower or shifted; retry
++  Pi0 with next prompt-ladder rung.
++- **Object slipped mid-carry.** `release` returns top-level
++  `terminated=false` and the object
++  is no longer where you `release`d it. `release`, re-pre-pos above it,
++  `pi0_pick` again, traverse again.
++- **OSC stuck.** `move_to` returns `log.result.final_dist_m > 0.05` at
++  `log.result.max_steps` and
++  same xy twice → try `rotate_pitch`, split into more waypoints, or
++  `move_pose` (co-varying) for the cabinet-front singularity.
++- **Placement off because localization was wrong.** The release puts the
++  object on bare table instead of on the plate. Re-inspect `agentview_high.png`,
++  pick a different pixel on the target region (sample 3 pixels on the plate's
++  flat top, median the back-projected xy), redo. Tip: if depth at your chosen
++  pixel is much closer than the table z, you picked the camera's near edge /
++  an object rim — pick again.
++
++## Verifying strict compliance
++
++Before saving a failure audit, confirm your command history is physics-only. The
++teleport primitives are not even in the tool list, but audit it anyway: inspect
++each recorded step with `view_env_state` and confirm every `log.command.action`
++is one of the
++allowed physics primitives (`move_to`, `pi0_pick`, `pi0_doubled`, `release`,
++`set_gripper`, `rotate_wrist`, `rotate_pitch`, `move_pose`) — no
++`set_object_pose` / `articulate_to` / `js_move_to` / `carry_object` appears.
++
++## Ending a successful run
++
++When top-level `terminated == true` in the latest tool result, the task is solved:
++call `finish({"status":"success","summary":"…"})` as your next action, with a short,
++truthful summary. Do not read or write any audit, recipe, memory, or prior-run file to
++wrap up, and do not wait for this run's recipe: the runner exports the recipe
++(`{output_dir}/recipe_{recipe_tag}.jsonl`) and saves the transcript itself after `finish`.
++
++If unrecoverable after honest exploration in this one episode, write
++`{output_dir}/{recipe_tag}.json` with `terminated: false` +
++`strategy_notes` describing what you tried, the back-projected xyz you used, and
++which step failed. Then call `finish` (NO reset, NO second attempt).
++
++> The `regime: "strict_perception"` tag distinguishes these audits from the
++> oracle-state `strict` regime in mixed-mode datasets.
++
++## Iteration heuristics
++
++- After 2 failed retries on the same step, **stop tuning numerics** and
++  inspect `agentview_high.png` at pick / pre-release /
++  post-release. The visual disagreement is usually the bug (you picked the
++  wrong pixel, or Pi0 grabbed the decoy). This is the lesson of
++  `feedback_failure_forensics.md` — applies even more strongly here.
++- If a release reports `term=False` but the object is visibly on the target
++  region, descend 1–2 cm more and `release` again; predicate often needs
++  contact, not just hover.
++- Once you use `back_project`, trust it: if a localization "feels off", it's
++  because you picked the wrong pixel — not because the depth / calibration is
++  wrong. (`back_project` inverts `K` before the extrinsic; the raw
++  `E @ [col·z, row·z, z, 1]` form skips it and is wrong — which is why you use
++  `back_project` and never hand-roll the math.)
++
++## What "strict_perception" means concretely
++
++- **No GT object coordinates anywhere in your reasoning.** The `state` you
++  read has none; the only legitimate sources of object xyz are the camera
++  images + depth + the precomputed agentview and wrist world maps (via
++  `back_project`).
++- **No teleport primitives.** The four are deleted.
++- **Pi0 only does the grasp.** You script every motion + release.
++- **Fully oracle-free, including the grasp.** There is no GT-lift oracle —
++  `pi0_pick` reads NO GT object pose and takes no tracking argument. You judge
++  the grasp from gripper width + the wrist cam, and TASK success from
++  top-level `terminated` (the benchmark predicate).
++- **Single attempt.** One episode, no reset (Rule 2).
++- The expected audit `regime` is `strict_perception`.
++
++## Reference cases
++
++The seed-0 sweep results live under `resources/libero/results_*_pert/`
++(`results_10_pert`, `results_object_pert`, `results_spatial_pert`,
++`results_goal_pert` — PRO swap+task, t0–t9). Each solved cell has an audit JSON
+++ a `recipe_{tag}.jsonl` command sequence. The consistent winning pattern:
++localize → pre-pos → `pi0_pick` → `set_gripper` → move → `release` in 6–12
++commands.
++
++Begin by reading `resources/libero/memory/MEMORY.md`, then call
++`view_env_state({"step": 0})` and inspect `agentview_high.png`
++(+ metadata via `view_camera_meta`); localize the target object via
++`back_project`, then plan and execute.
+diff --git a/robots/libero/prompt_bundle.py b/robots/libero/prompt_bundle.py
+index f3c8334..7e94433 100644
+--- a/robots/libero/prompt_bundle.py
++++ b/robots/libero/prompt_bundle.py
+@@ -19,6 +19,7 @@ from __future__ import annotations
+ from collections.abc import Mapping
+ 
+ from robots.libero.prompts import explore as explore_parts
++from robots.libero.prompts import knowledge_eval as knowledge_parts
+ from robots.libero.prompts import local_eval as local_eval_parts
+ from robots.libero.prompts import system as system_parts
+ from robots.libero.prompts import user as user_parts
+@@ -29,6 +30,8 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
+     """Assemble the LIBERO system prompt for the selected run mode."""
+     if (variables or {}).get("mode", "eval") == "explore":
+         return explore_parts.system_prompt()
++    if (variables or {}).get("knowledge_profile", "mem-proven") == "proven":
++        return knowledge_parts.system_prompt(str((variables or {}).get("finish_rule", "audit")))
+     if (variables or {}).get("memory_profile", "hf") == "local":
+         return local_eval_parts.system_prompt()
+     return {
+@@ -53,10 +56,16 @@ def system_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
+ 
+ def user_prompt(variables: Mapping[str, object] | None = None) -> PromptNode:
+     """Assemble the LIBERO user prompt tree."""
++    begin = user_parts.BEGIN
++    cell = user_parts.CELL
++    if (variables or {}).get("knowledge_profile", "mem-proven") == "proven":
++        begin = knowledge_parts.BEGIN_NO_MEMORY
++        if (variables or {}).get("finish_rule", "audit") == "direct":
++            cell = knowledge_parts.CELL_FINISH_DIRECT
+     return {
+-        "CELL": user_parts.CELL,
++        "CELL": cell,
+         "MODE": user_parts.MODE,
+-        "BEGIN": user_parts.BEGIN,
++        "BEGIN": begin,
+     }
+ 
+ 
+diff --git a/robots/libero/prompts/knowledge_eval.py b/robots/libero/prompts/knowledge_eval.py
+new file mode 100644
+index 0000000..4c2dc68
+--- /dev/null
++++ b/robots/libero/prompts/knowledge_eval.py
+@@ -0,0 +1,256 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""The ``proven`` knowledge profile of the single-attempt LIBERO prompt.
++
++``mem-proven`` (the default) is the unmodified evaluation prompt.  ``proven``
++follows the paper's zero-shot setting (arXiv 2607.08448, LIBERO-Pro Goal, Table
++5): no retrieval of Task Specific Memory (seed-0 recipe files) or Global Memory
++(the memory library).  The PROVEN LEVERS and the guides stay; what goes is every
++instruction to read memory or seed-0 reference files, and the file tools only
++reach the guides and the run's own output directory (``proven_read_roots``).
++
++Each edit names the exact official fragment it replaces and fails loudly when
++that fragment is missing or ambiguous, so the profile cannot drift silently
++when the official prompt changes.
++"""
++
++from __future__ import annotations
++
++from pathlib import Path
++
++from robots.libero.prompts import system as base
++from robots.libero.prompts import user as user_parts
++from rpent.context.prompt_utils import Numbered, PromptNode
++
++KNOWLEDGE_PROFILES = ("mem-proven", "proven")
++
++#: The official file tools read any path on the machine -- the memory library,
++#: seed-0 references, and other episodes' audits and recipes included.  Under
++#: ``proven`` the toolkit confines them to ``proven_read_roots``.
++GUARDED_READ_TOOLS = ("read_text_file", "list_dir")
++GUIDES_DIR = Path(__file__).resolve().parents[1] / "guides"
++
++
++def proven_read_roots(output_dir: Path | str) -> tuple[Path, ...]:
++    """Directories the ``proven`` file tools may read: guides and this run."""
++    return (GUIDES_DIR, Path(output_dir).resolve())
++
++
++def _replace_once(text: str, old: str, new: str) -> str:
++    if text.count(old) != 1:
++        raise RuntimeError(f"expected exactly one prompt fragment: {old!r}")
++    return text.replace(old, new)
++
++
++def _between(text: str, start: str, end: str) -> tuple[str, str]:
++    """Split ``text`` into what precedes ``start`` and what begins at ``end``."""
++    for marker in (start, end):
++        if text.count(marker) != 1:
++            raise RuntimeError(f"expected exactly one prompt fragment: {marker!r}")
++    head, rest = text.split(start, 1)
++    if end not in rest:
++        raise RuntimeError(f"{end!r} does not follow {start!r}")
++    return head, end + rest.split(end, 1)[1]
++
++
++_MECHANICS = "CRITICAL MECHANICS (cost many wasted attempts before they were nailed):"
++
++# The paper's zero-shot setting: the agent "does not retrieve the target-setting
++# Task Specific Memory or the corresponding Global Memory".  The PROVEN LEVERS are
++# part of the prompt, not of either memory, and stay whole -- per-task seed-0
++# recipes included; only the preamble that sends the planner to the seed-0
++# reference files and the task memory is replaced.
++_, _levers = _between(base.PROVEN_LEVERS, "These are battle-tested", _MECHANICS)
++PROVEN_WITHOUT_EXTERNAL_MEMORY = (
++    "Use the following fixed, planner-visible operating lessons. They do not grant "
++    "access to any external recipe, Task Memory, Global Memory, or prior-run file. "
++    "Re-localize every coordinate from the current scene.\n\n" + _levers
++)
++
++RULES_NO_MEMORY = _replace_once(
++    base.RULES,
++    " and the relevant memory/guides BEFORE your first",
++    " and the relevant guides BEFORE your first",
++)
++RULES_NO_MEMORY = _replace_once(
++    RULES_NO_MEMORY,
++    "from sibling\n   recipes, or by guessing",
++    "from prior runs or by guessing",
++)
++
++LOCALIZATION_NO_MEMORY = _replace_once(
++    base.LOCALIZATION,
++    "ALWAYS apply the manipulation offsets from memory to the PERCEIVED position\n"
++    "(e.g. BOWL: eef_y = plate_y + 0.045). Verify visually in `agentview_high.png`\n"
++    "after moving.",
++    "Plan every manipulation from the PERCEIVED position and verify visually in\n"
++    "`agentview_high.png` after moving.",
++)
++
++# Step 1 reads the memory library and step 3 the seed-0 references; step 2, the
++# guides, stays.
++if not base.WORKFLOW_STEPS[1].startswith("READ THE GUIDES"):
++    raise RuntimeError("expected the guides to be workflow step 2")
++WORKFLOW_NO_MEMORY = base.WORKFLOW_STEPS[1:2] + base.WORKFLOW_STEPS[3:]
++
++BEGIN_NO_MEMORY = (
++    'Read the guides, then call `view_env_state({"step": 0})` and inspect '
++    "`agentview_high.png`. Localize the target, then plan and execute. Do not look "
++    "for memory, recipe, or prior-run files."
++)
++
++
++# ----------------------------------------------------------------------------
++# Finish rule (``--finish-rule``, ``proven`` only).  ``audit`` (the default) is
++# the prompt above, unchanged.  ``direct`` replaces only the wrap-up after a
++# solved episode: the planner calls ``finish`` right away instead of writing an
++# audit, browsing recipes, or waiting for this run's recipe (the runner exports
++# the recipe and saves the transcript after the planner returns).  An unsolved
++# episode keeps its honest ``terminated:false`` audit.  Nothing here ends an
++# episode or calls ``finish`` for the planner; only the text it reads changes.
++# ----------------------------------------------------------------------------
++FINISH_RULES = ("audit", "direct")
++#: ``direct`` points the planner at copies of the two guides whose wrap-up
++#: sections are edited the same way (rl/fin/make_direct_guides.py writes them).
++GUIDES_DIRECT_DIR = GUIDES_DIR / "finish_direct"
++
++_SUCCESS_FINISH_DIRECT = (
++    "call `finish` as your NEXT action, with status \"success\" and a short, "
++    "truthful summary of what you did. Do not read or write any audit, recipe, "
++    "memory, or prior-run file to wrap up, and do not wait for this run's recipe "
++    "to appear: the runner saves the run record (transcript and recipe) itself."
++)
++
++ROLE_FINISH_DIRECT = _replace_once(
++    base.ROLE_AND_EVALUATION,
++    "**STOP instead and write the audit** (success or honest\n> `terminated:false`).",
++    "**STOP instead and write the honest audit** (`terminated:false`;\n"
++    "> a solved task needs no audit, just `finish`).",
++)
++
++RULES_FINISH_DIRECT = _replace_once(
++    RULES_NO_MEMORY,
++    "When the task terminates, OR when your single best\n"
++    "   sequence is exhausted (you'd otherwise want to reset), STOP and write the audit\n"
++    "   (success or honest `terminated:false`), then call `finish`.",
++    "When the task terminates (top-level `terminated == true`),\n"
++    "   call `finish` directly (WORKFLOW, last step). When your single best sequence is\n"
++    "   exhausted (you'd otherwise want to reset), STOP and write the honest audit\n"
++    "   (`terminated:false`), then call `finish`.",
++)
++
++_GUIDE_STEP = WORKFLOW_NO_MEMORY[0]
++_WRAP_UP_STEP = WORKFLOW_NO_MEMORY[-1]
++if not _WRAP_UP_STEP.startswith("WHEN top-level `terminated == true`"):
++    raise RuntimeError("expected the success wrap-up to be the last workflow step")
++WORKFLOW_FINISH_DIRECT = (
++    (
++        _replace_once(
++            _replace_once(
++                _GUIDE_STEP,
++                "- `robots/libero/guides/strict_hybrid_guide.md`",
++                "- `robots/libero/guides/finish_direct/strict_hybrid_guide.md`",
++            ),
++            "- `robots/libero/guides/pro_hybrid_guide.md`",
++            "- `robots/libero/guides/finish_direct/pro_hybrid_guide.md`",
++        ),
++    )
++    + tuple(WORKFLOW_NO_MEMORY[1:-1])
++    + (
++        _replace_once(
++            _WRAP_UP_STEP,
++            "a. Write audit `{{output_dir}}/{{recipe_tag}}.json` with:\n"
++            "   suite, task_id, seed, regime:\"strict_perception\", strategy_notes (incl. how\n"
++            "   you localized), pick_result, final_state (latest state's `state`),\n"
++            "   terminated:true.\n"
++            "b. Call `finish`.\n",
++            _SUCCESS_FINISH_DIRECT + "\n",
++        ),
++    )
++)
++
++OUTPUT_DISCIPLINE_FINISH_DIRECT = _replace_once(
++    base.OUTPUT_DISCIPLINE,
++    "- Save the audit BEFORE calling `finish`.\n"
++    "- Stop immediately after writing the audit and calling `finish`. Do not chat further.",
++    "- After a success, call `finish` directly; an audit is written only for an\n"
++    "  unsolved episode, BEFORE its `finish`.\n"
++    "- Stop immediately after calling `finish`. Do not chat further.",
++)
++
++#: The cell block of the user prompt: the recipe line goes (the runner writes the
++#: recipe; the planner does not look for it), the audit path stays for the
++#: unsolved case.
++CELL_FINISH_DIRECT = _replace_once(
++    _replace_once(
++        user_parts.CELL,
++        "- audit:      {{output_dir}}/{{recipe_tag}}.json\n",
++        "- audit:      {{output_dir}}/{{recipe_tag}}.json   (only for an unsolved episode)",
++    ),
++    "- recipe:     {{output_dir}}/recipe_{{recipe_tag}}.jsonl",
++    "",
++)
++
++#: Tool descriptions the planner sees under ``direct`` (schemas and handlers unchanged).
++FINISH_DIRECT_TOOL_DESCRIPTIONS = {
++    "finish": (
++        "Call when the task is complete or unrecoverable. Halts the agent loop. Once "
++        "the latest tool result shows top-level `terminated == true`, call finish "
++        "directly with status \"success\" and a short, truthful summary; no audit, "
++        "recipe, or other file is needed (the runner saves the run record). For an "
++        "unsolved episode, save the honest audit first."
++    ),
++    "read_text_file": "Read a UTF-8 text file, e.g. the guides. Large files are truncated.",
++    "write_text_file": (
++        "Write a UTF-8 text file (creates parent dirs). Use this for the honest audit "
++        "JSON of an unsolved episode."
++    ),
++}
++
++
++def system_prompt(finish_rule: str = "audit") -> PromptNode:
++    """Build the fixed-Proven prompt without external memory access."""
++    if finish_rule not in FINISH_RULES:
++        raise ValueError(f"unknown finish rule {finish_rule!r}; expected one of {FINISH_RULES}")
++    direct = finish_rule == "direct"
++    return {
++        "ROLE AND EVALUATION": ROLE_FINISH_DIRECT if direct else base.ROLE_AND_EVALUATION,
++        "FIXED PROVEN LEVERS (NO EXTERNAL MEMORY)": PROVEN_WITHOUT_EXTERNAL_MEMORY,
++        "RUNTIME": base.RUNTIME,
++        "YOUR GOAL": base.GOAL,
++        "RULES (NON-NEGOTIABLE)": RULES_FINISH_DIRECT if direct else RULES_NO_MEMORY,
++        "LOCALIZATION — how to get an object's world xyz WITHOUT GT coords": (
++            LOCALIZATION_NO_MEMORY
++        ),
++        "FIRST-STEP ALGORITHM — agentview = IDENTITY, wrist = GEOMETRY": (
++            base.PERCEPTION_ALGORITHM
++        ),
++        "WORKFLOW": Numbered(WORKFLOW_FINISH_DIRECT if direct else WORKFLOW_NO_MEMORY),
++        "KEY HYPERPARAMETERS": base.KEY_HYPERPARAMETERS,
++        "OUTPUT DISCIPLINE": OUTPUT_DISCIPLINE_FINISH_DIRECT if direct else base.OUTPUT_DISCIPLINE,
++    }
++
++
++__all__ = [
++    "BEGIN_NO_MEMORY",
++    "CELL_FINISH_DIRECT",
++    "FINISH_DIRECT_TOOL_DESCRIPTIONS",
++    "FINISH_RULES",
++    "GUARDED_READ_TOOLS",
++    "GUIDES_DIRECT_DIR",
++    "KNOWLEDGE_PROFILES",
++    "proven_read_roots",
++    "system_prompt",
++]
+diff --git a/robots/libero/robot_spec.py b/robots/libero/robot_spec.py
+index e6eff17..99449a9 100644
+--- a/robots/libero/robot_spec.py
++++ b/robots/libero/robot_spec.py
+@@ -116,6 +116,8 @@ def get_toolkit(
+     mode: str = "evaluation",
+     attempts_per_session: int = 0,
+     state_output_dir: Path | str | None = None,
++    knowledge_profile: str = "mem-proven",
++    finish_rule: str = "audit",
+ ):
+     """Return the LIBERO toolkit (common tools + LIBERO primitives)."""
+     from robots.libero.toolkit import LiberoToolkit
+@@ -126,6 +128,8 @@ def get_toolkit(
+         mode=mode,
+         attempts_per_session=attempts_per_session,
+         state_output_dir=state_output_dir,
++        knowledge_profile=knowledge_profile,
++        finish_rule=finish_rule,
+     )
+ 
+ 
+@@ -192,6 +196,24 @@ def _add_cli_args(parser: argparse.ArgumentParser, use_dashboard: bool) -> None:
+         "(protocol=http|socket, defaults to http). "
+         "If unset, a local SAM3 server is spawned.",
+     )
++    parser.add_argument(
++        "--knowledge-profile",
++        choices=["mem-proven", "proven"],
++        default="mem-proven",
++        help="mem-proven (default) is the unmodified prompt and tool set. proven "
++        "keeps only the cross-task Proven levers: no memory library, guides, "
++        "seed-0 references, per-task recipes, or file-reading tools.",
++    )
++    parser.add_argument(
++        "--finish-rule",
++        choices=["audit", "direct"],
++        default="audit",
++        help="Wrap-up after a solved episode (--knowledge-profile proven only). audit "
++        "(default) is the unchanged prompt: write the audit, then finish. direct: call "
++        "finish right away with status success and a short summary; no audit/recipe "
++        "reading or writing (the runner saves transcript and recipe). Unsolved "
++        "episodes keep the honest audit either way.",
++    )
+     parser.add_argument(
+         "--cuda-device",
+         type=int,
+@@ -219,6 +241,18 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
+         raise ValueError("--explore cannot be used with --memory-profile hf")
+     if explore and args.explore_sessions <= 0:
+         raise ValueError("--explore-sessions must be greater than 0")
++    knowledge_profile = getattr(args, "knowledge_profile", "mem-proven")
++    if knowledge_profile == "proven" and (
++        explore or args.memory_dir is not None or requested_profile == "local"
++    ):
++        raise ValueError(
++            "--knowledge-profile proven uses no external memory: it takes no "
++            "--explore, --memory-dir, or --memory-profile local"
++        )
++    finish_rule = getattr(args, "finish_rule", "audit")
++    if finish_rule != "audit" and knowledge_profile != "proven":
++        # explore / memory runs keep their own wrap-up (memory merge reads their artifacts)
++        raise ValueError("--finish-rule direct is only defined for --knowledge-profile proven")
+     memory_profile = requested_profile or ("local" if explore else "hf")
+     if memory_profile == "hf" and args.memory_dir is not None:
+         raise ValueError("--memory-dir requires --memory-profile local or --explore")
+@@ -241,6 +275,8 @@ def _parse_config(args: argparse.Namespace) -> RunConfig:
+         "recipe_tag": recipe_tag,
+         "mode": "explore" if explore else "eval",
+         "memory_profile": memory_profile,
++        "knowledge_profile": knowledge_profile,
++        "finish_rule": finish_rule,
+         "memory_dir": str(memory_dir),
+         "reference_tag": f"{args.suite.replace('libero_', '')}_t{args.task}_s0",
+         # Per-cell inbox: parallel explore runs must not append to a shared file.
+diff --git a/robots/libero/toolkit.py b/robots/libero/toolkit.py
+index 69154c3..b59ab41 100644
+--- a/robots/libero/toolkit.py
++++ b/robots/libero/toolkit.py
+@@ -20,14 +20,17 @@ LIBERO primitives (``move_to``, ``pi0_pick``, ``release``, ...) on top.
+ 
+ from __future__ import annotations
+ 
++import os
++import time
+ from functools import partial
+ from pathlib import Path
+ from typing import Any
+ 
+ from robots.libero import tools as libero_tools
+ from rpent.dashboard.events import DashboardEventSink
++from rpent.reward.facts import ROOT_ENV, SimTruthRecorder
+ from rpent.tools.state import EnvState
+-from rpent.tools.toolkit import Toolkit, readonly
++from rpent.tools.toolkit import Toolkit, ToolResult, _is_readonly, readonly
+ from rpent.utils.logging import get_logger, get_output_dir
+ 
+ logger = get_logger("libero_toolkit")
+@@ -49,10 +52,16 @@ class LiberoToolkit(Toolkit):
+         mode: str = "evaluation",
+         attempts_per_session: int = 0,
+         state_output_dir: Path | str | None = None,
++        knowledge_profile: str = "mem-proven",
++        sim_truth_root: Path | str | None = None,
++        finish_rule: str = "audit",
+     ) -> None:
+         self._state_output_dir = Path(state_output_dir or get_output_dir())
+         state = EnvState(self._state_output_dir)
+         super().__init__(dashboard_events=dashboard_events, state=state)
++        self._file_tools_confined = knowledge_profile == "proven"
++        if self._file_tools_confined:
++            self._confine_read_tools()
+         if mode not in {"evaluation", "exploration"}:
+             raise ValueError(f"unsupported LIBERO toolkit mode: {mode!r}")
+         self._mode = mode
+@@ -62,11 +71,120 @@ class LiberoToolkit(Toolkit):
+         self._attempts_per_session: int = max(0, int(attempts_per_session))
+         self._session_attempt: int = 1
+         self.init_primitives(primitives_kwargs=primitives_kwargs)
++        # Sim-truth recorder (training / audit side). Off unless a root is
++        # given here or through RPENT_SIM_TRUTH_ROOT AND the file tools are
++        # confined (knowledge profile proven) AND the root is outside every
++        # planner-readable path; when off, every hook below is a no-op and
++        # the toolkit behaves exactly as before.
++        self._truth = self._make_truth_recorder(sim_truth_root)
++        self._truth.start()
+         self._register_libero_tools()
++        if finish_rule != "audit":
++            self._apply_finish_rule(finish_rule)
++
++    def _apply_finish_rule(self, finish_rule: str) -> None:
++        """``--finish-rule direct``: only the descriptions the planner reads change.
++
++        Schemas and handlers stay as registered (including the ``proven`` read
++        confinement); nothing here ends an episode or calls ``finish``.
++        """
++        from robots.libero.prompts import knowledge_eval
++
++        if finish_rule != "direct" or not self._file_tools_confined or self._mode != "evaluation":
++            raise ValueError("finish_rule 'direct' needs knowledge profile proven in evaluation mode")
++        for name, description in knowledge_eval.FINISH_DIRECT_TOOL_DESCRIPTIONS.items():
++            spec, handler = self._tools[name]
++            self.add_tool(name, {**spec, "description": description}, handler)
++
++    # ------------------------------------------------------------------
++    # Sim-truth recording (never reaches the planner)
++    # ------------------------------------------------------------------
++    def _make_truth_recorder(self, root: Path | str | None) -> SimTruthRecorder:
++        if root is None:
++            root = os.environ.get(ROOT_ENV) or None
++        ids: dict[str, Any] = {}
++        if root:
++            try:
++                ids = dict(self._primitives.env.get_env_meta())
++            except Exception as e:  # noqa: BLE001 - ids are optional
++                logger.warning("sim-truth: env meta unavailable: %s", e)
++        # The recorder refuses to run unless the planner's file tools are
++        # confined (knowledge profile ``proven``) and the truth root lies
++        # outside every root they can reach; see SimTruthRecorder.isolation_problems.
++        from robots.libero.prompts import knowledge_eval
++
++        confined = self._file_tools_confined
++        read_roots = list(knowledge_eval.proven_read_roots(self._state_output_dir)) if confined else []
++        return SimTruthRecorder(
++            root=root,
++            probe_fn=self._primitives.env.goal_probe,
++            done_flags_fn=lambda: (self._primitives.env.terminated, self._primitives.env.truncated),
++            output_dir=self._state_output_dir,
++            ids=ids,
++            file_tools_confined=confined,
++            planner_read_roots=read_roots,
++        )
++
++    def _before_tool_call(self, name, handler, input_dict) -> None:
++        # inside the exclusive tool operation: probe the goal predicates
++        # before a state-advancing primitive runs (read-only tools: nothing)
++        if self._truth.enabled and not _is_readonly(handler):
++            self._truth.begin_exec(name)
++
++    def _after_tool_call(self, name, handler, input_dict, result, failed) -> None:
++        if self._truth.enabled and not _is_readonly(handler):
++            # a tool may report an error without raising (e.g. a refused
++            # explore-mode reset): that is an error too, and no new segment
++            err = result.get("error") if isinstance(result, dict) else None
++            self._truth.end_exec(
++                self._truth.current_exec_seq(),
++                error=str(err) if (failed or err) else None,
++                resets_segment=(name == "reset"),
++            )
++
++    def execute_tool(self, name: str, input_dict: dict[str, Any]) -> ToolResult:
++        started = time.perf_counter()
++        self._truth.reset_thread_state()  # never inherit an exec_seq from an earlier call on this thread
++        result = super().execute_tool(name, input_dict)
++        if self._truth.enabled:
++            entry = self._tools.get(name)
++            advancing = entry is not None and not _is_readonly(entry[1])
++            self._truth.note_call(
++                name,
++                input_dict,
++                env_advancing=advancing,
++                result=result.result,
++                elapsed_s=round(time.perf_counter() - started, 3),
++            )
++        return result
+ 
+     # ------------------------------------------------------------------
+     # Registration
+     # ------------------------------------------------------------------
++    def _confine_read_tools(self) -> None:
++        """``proven``: the file tools reach the guides and this run, nothing else."""
++        from robots.libero.prompts import knowledge_eval
++        from rpent.tools import common
++
++        roots = knowledge_eval.proven_read_roots(self._state_output_dir)
++
++        def confined(handler):
++            @readonly
++            def guarded(path: str = "", **kwargs):
++                target = common._resolve(path).resolve() if path else roots[-1]
++                if not any(target == root or root in target.parents for root in roots):
++                    return {
++                        "error": "not readable in this run: only the guides and "
++                        f"this run's output directory are ({target})"
++                    }
++                return handler(str(target), **kwargs)
++
++            return guarded
++
++        for name in knowledge_eval.GUARDED_READ_TOOLS:
++            spec, handler = self._tools[name]
++            self.add_tool(name, spec, confined(handler))
++
+     def _register_libero_tools(self) -> None:
+         # These read-only handlers need the run's EnvState bound in. Every
+         # other spec binds to a primitive-driver method and captures state by
+@@ -197,6 +315,13 @@ class LiberoToolkit(Toolkit):
+ 
+     def close(self) -> None:
+         """Flush the agent-side video buffer through ``EnvState``."""
++        try:
++            self._truth.close(
++                terminated=self._primitives.env.terminated,
++                truncated=self._primitives.env.truncated,
++            )
++        except Exception as e:  # noqa: BLE001 - never abort cleanup
++            logger.warning("failed to write the sim-truth record: %s", e)
+         try:
+             frames = self._primitives.stop_recording()
+             if frames:
+diff --git a/rpent/cli/dashboard.py b/rpent/cli/dashboard.py
+index b2acf01..d483eb1 100644
+--- a/rpent/cli/dashboard.py
++++ b/rpent/cli/dashboard.py
+@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING, Any
+ 
+ from rpent.cli.main import _handoff_message, _serialize_messages
+ from rpent.dashboard.events import RunStartedEvent
+-from rpent.planner.base import build_planner
++from rpent.planner.base import api_planner_options, build_planner
+ from rpent.robots import get_toolkit
+ from rpent.utils.logging import get_logger, init_output_dir
+ from rpent.utils.resources import ensure_resources
+@@ -104,6 +104,7 @@ def run_dashboard_session(
+     if (
+         not getattr(args, "explore", False)
+         and getattr(args, "memory_profile", "hf") == "hf"
++        and getattr(args, "knowledge_profile", "mem-proven") != "proven"
+     ):
+         ensure_resources(robot_spec)
+     state = DashboardState(
+@@ -235,6 +236,9 @@ def _run_dashboard_task(
+                             0,
+                         ),
+                         state_output_dir=state_output_dir,
++                        knowledge_profile=getattr(
++                            task_args, "knowledge_profile", "mem-proven"
++                        ),
+                     )
+                 else:
+                     toolkit = get_toolkit(
+@@ -257,6 +261,7 @@ def _run_dashboard_task(
+                         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
+                         dashboard_events=state,
+                         no_images=args.no_images,
++                        **api_planner_options(args),
+                     )
+                     result = planner.solve(
+                         system_prompt=system_prompt,
+diff --git a/rpent/cli/main.py b/rpent/cli/main.py
+index 5c208be..b856891 100644
+--- a/rpent/cli/main.py
++++ b/rpent/cli/main.py
+@@ -52,7 +52,11 @@ from rpent.dashboard.events import (
+     NullDashboardEventSink,
+     RunStartedEvent,
+ )
+-from rpent.planner.base import REASONING_EFFORTS, build_planner
++from rpent.planner.base import (
++    REASONING_EFFORTS,
++    api_planner_options,
++    build_planner,
++)
+ from rpent.robots import enumerate_robots, get_robot_spec, get_toolkit
+ from rpent.utils.logging import get_logger, init_output_dir
+ from rpent.utils.resources import ensure_resources
+@@ -143,6 +147,27 @@ def _build_argparser() -> argparse.ArgumentParser:
+     )
+     ap.add_argument("--max-turns", type=int, default=100)
+     ap.add_argument("--max-tokens", type=int, default=8192)
++    ap.add_argument(
++        "--no-send-back-thinking",
++        dest="send_back_thinking",
++        action="store_false",
++        help="API planner, openai-chat models only: do not resend earlier turns' "
++        "thinking with each request. Default: resend it, as pydantic-ai does.",
++    )
++    for flag, kind in (
++        ("--temperature", float),
++        ("--top-p", float),
++        ("--top-k", int),
++        ("--presence-penalty", float),
++        ("--generation-seed", int),
++    ):
++        ap.add_argument(
++            flag,
++            type=kind,
++            default=None,
++            help="API planner sampling setting. Default: not sent, so the "
++            "endpoint's own default applies.",
++        )
+     ap.add_argument(
+         "--reasoning-effort",
+         choices=REASONING_EFFORTS,
+@@ -278,6 +303,7 @@ def _start_continuation_session(
+         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
+         dashboard_events=dashboard_events,
+         no_images=args.no_images,
++        **api_planner_options(args),
+     )
+     system_prompt = prompt_bundle.render(
+         "system",
+@@ -346,7 +372,9 @@ def main() -> int:
+ 
+     # Preserve the original HF-backed evaluation behavior by default.
+     memory_profile = getattr(args, "memory_profile", "hf")
+-    if not getattr(args, "explore", False) and memory_profile == "hf":
++    if getattr(args, "knowledge_profile", "mem-proven") == "proven":
++        logger.info("resources: knowledge profile proven uses no memory resources")
++    elif not getattr(args, "explore", False) and memory_profile == "hf":
+         ensure_resources(robot_spec)
+     else:
+         logger.info("resources: using local %s memory profile", memory_profile)
+@@ -366,6 +394,7 @@ def main() -> int:
+         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
+         dashboard_events=dashboard_events,
+         no_images=args.no_images,
++        **api_planner_options(args),
+     )
+     prompt_bundle = robot_spec.prompts
+     prompt_vars = {**prompt_vars, "output_dir": output_dir}
+@@ -406,6 +435,7 @@ def main() -> int:
+     # --- agent loop --------------------------------------------------------
+     t0 = time.time()
+     finish_result, messages, agent_error = None, [], None
++    solved = False
+     stats: dict = {}
+     first_user_msg: str | None = user_msg
+     if await_first_prompt is not None:
+@@ -453,6 +483,8 @@ def main() -> int:
+                         0,
+                     ),
+                     state_output_dir=state_output_dir,
++                    knowledge_profile=getattr(args, "knowledge_profile", "mem-proven"),
++                    finish_rule=getattr(args, "finish_rule", "audit"),
+                 )
+             else:
+                 toolkit = get_toolkit(
+@@ -512,6 +544,8 @@ def main() -> int:
+         **task_desc,
+         "model": args.model,
+         "elapsed_s": round(elapsed, 1),
++        "solved": solved,
++        "agent_error": agent_error,
+         "finish": finish_result,
+         "stats": stats,
+         "messages": _serialize_messages(messages),
+diff --git a/rpent/planner/api_loop.py b/rpent/planner/api_loop.py
+index 20ae484..b15ba6f 100644
+--- a/rpent/planner/api_loop.py
++++ b/rpent/planner/api_loop.py
+@@ -33,7 +33,7 @@ from collections.abc import Callable
+ from pathlib import Path
+ from typing import Any
+ 
+-from pydantic_ai import Agent, BinaryContent, ModelSettings, Tool, ToolReturn
++from pydantic_ai import Agent, BinaryContent, ModelSettings, RunContext, Tool, ToolReturn
+ from pydantic_ai.capabilities import ProcessHistory, Thinking
+ from pydantic_ai.exceptions import ModelHTTPError, UsageLimitExceeded
+ from pydantic_ai.messages import (
+@@ -58,6 +58,7 @@ from rpent.dashboard.events import (
+ from rpent.dashboard.interaction import DashboardInteractionPort, DashboardMessage
+ from rpent.dashboard.planner_control import DashboardPlannerControl
+ from rpent.planner.base import REASONING_EFFORTS, PlannerResult
++from rpent.tools.call_context import bound_call
+ from rpent.tools.state import EnvState
+ from rpent.tools.toolkit import Toolkit
+ from rpent.utils.logging import get_logger
+@@ -88,9 +89,11 @@ class ApiAgentLoop:
+         *,
+         dashboard_events: DashboardEventSink,
+         timeout_s: int | None = None,
++        sampling: dict[str, float | int] | None = None,
+     ):
+         """Store the pydantic-ai model and the output-token cap."""
+         self._model = model
++        self._sampling = dict(sampling or {})
+         self._max_tokens = max_tokens
+         self._dashboard_events = dashboard_events
+         self._no_images = no_images
+@@ -368,7 +371,9 @@ class ApiAgentLoop:
+             self._model,
+             instructions=system_prompt or None,
+             tools=_build_tools(toolkit, no_images=self._no_images),
+-            model_settings=_build_model_settings(self._model, self._max_tokens),
++            model_settings=_build_model_settings(
++                self._model, self._max_tokens, self._sampling
++            ),
+             capabilities=[
+                 Thinking(effort=thinking_effort),
+                 ProcessHistory(processor=_prune_history_images),
+@@ -624,9 +629,28 @@ class _ApiDashboardSession:
+                     await self._control.tool_completed(self)
+ 
+ 
+-def _build_model_settings(model: Model, max_tokens: int) -> ModelSettings:
++def _build_model_settings(
++    model: Model, max_tokens: int, sampling: dict[str, float | int] | None = None
++) -> ModelSettings:
+     """Build model settings, enabling prompt caching for Anthropic models."""
+     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
++    from pydantic_ai.models.openai import OpenAIChatModel
++
++    # Only what the caller set is sent; the endpoint's defaults cover the rest.
++    sampling = dict(sampling or {})
++    extra: dict[str, Any] = {
++        name: sampling[name]
++        for name in ("temperature", "top_p", "presence_penalty")
++        if name in sampling
++    }
++    if "generation_seed" in sampling:
++        extra["seed"] = sampling["generation_seed"]
++    if "top_k" in sampling:
++        # Chat Completions has no top_k field; vLLM takes it in the body.
++        if isinstance(model, OpenAIChatModel):
++            extra["extra_body"] = {"top_k": sampling["top_k"]}
++        else:
++            extra["top_k"] = sampling["top_k"]
+ 
+     if isinstance(model, AnthropicModel):
+         return AnthropicModelSettings(
+@@ -634,8 +658,9 @@ def _build_model_settings(model: Model, max_tokens: int) -> ModelSettings:
+             anthropic_cache_instructions=True,
+             anthropic_cache_tool_definitions=True,
+             anthropic_cache_messages=True,
++            **extra,
+         )
+-    return ModelSettings(max_tokens=max_tokens)
++    return ModelSettings(max_tokens=max_tokens, **extra)
+ 
+ 
+ def _prune_history_images(messages: list[ModelMessage]) -> list[ModelMessage]:
+@@ -729,7 +754,9 @@ def _build_tools(toolkit: Toolkit, *, no_images: bool = False) -> list[Tool]:
+                 description=spec.get("description", ""),
+                 json_schema=spec.get("input_schema")
+                 or {"type": "object", "properties": {}},
+-                takes_ctx=False,
++                # the RunContext carries the provider's tool_call_id, which the
++                # toolkit records so facts can be joined to this exact call
++                takes_ctx=True,
+             )
+         )
+     return tools
+@@ -815,10 +842,16 @@ def _image_media_type(path: Path) -> str:
+ 
+ 
+ def _make_tool_function(toolkit: Toolkit, name: str, *, no_images: bool = False):
+-    """Return a callable that dispatches one tool call to the toolkit."""
++    """Return a callable that dispatches one tool call to the toolkit.
++
++    The call's identity (``tool_call_id``, pydantic-ai ``run_step``) is bound
++    for the duration of the dispatch only; the toolkit's records read it, the
++    tool result does not change.
++    """
+ 
+-    def _call(**kwargs: Any) -> Any:
+-        result = toolkit.execute_tool(name, kwargs)
++    def _call(ctx: RunContext[Any], **kwargs: Any) -> Any:
++        with bound_call(getattr(ctx, "tool_call_id", None), run_step=getattr(ctx, "run_step", None)):
++            result = toolkit.execute_tool(name, kwargs)
+         text, images = _content_blocks_to_pydantic(result.content_blocks)
+         if images and not no_images:
+             return ToolReturn(return_value=text, content=images)
+diff --git a/rpent/planner/base.py b/rpent/planner/base.py
+index 6033cd5..df85ef9 100644
+--- a/rpent/planner/base.py
++++ b/rpent/planner/base.py
+@@ -19,7 +19,7 @@ from __future__ import annotations
+ import os
+ import queue
+ from pathlib import Path
+-from typing import Protocol
++from typing import Any, Protocol
+ 
+ from rpent.dashboard.events import DashboardEventSink
+ from rpent.dashboard.interaction import DashboardInteractionPort
+@@ -114,6 +114,22 @@ class Planner(Protocol):
+ # ---------------------------------------------------------------------------
+ 
+ 
++SAMPLING_OPTIONS = ("temperature", "top_p", "top_k", "presence_penalty", "generation_seed")
++
++
++def api_planner_options(args: Any) -> dict[str, Any]:
++    """The API planner's optional CLI settings as ``build_planner`` keywords."""
++    sampling = {
++        name: getattr(args, name)
++        for name in SAMPLING_OPTIONS
++        if getattr(args, name, None) is not None
++    }
++    return {
++        "send_back_thinking": getattr(args, "send_back_thinking", True),
++        "sampling": sampling or None,
++    }
++
++
+ def build_planner(
+     planner_type: str,
+     *,
+@@ -128,6 +144,8 @@ def build_planner(
+     claude_code_max_budget_usd: float | None = None,
+     dashboard_events: DashboardEventSink,
+     no_images: bool = False,
++    send_back_thinking: bool = True,
++    sampling: dict[str, float | int] | None = None,
+ ):
+     """Build a planner for the given backend, resolving credentials from env vars."""
+     # Imports are deferred to avoid a circular import: api_loop / claude_code /
+@@ -165,7 +183,28 @@ def build_planner(
+                 kwargs["base_url"] = base_url
+             return provider_cls(**kwargs)
+ 
+-        api_model = infer_model(model, provider_factory=_provider_factory)
++        if send_back_thinking:
++            api_model = infer_model(model, provider_factory=_provider_factory)
++        else:
++            # pydantic-ai resends every earlier ThinkingPart as ``reasoning``.
++            # ``infer_model`` takes no profile and ``Model.profile`` is cached at
++            # construction, so the Chat Completions model is built here with the
++            # same provider and the one profile switch that stops the resend.
++            from pydantic_ai.models import parse_model_id
++            from pydantic_ai.models.openai import OpenAIChatModel
++            from pydantic_ai.profiles.openai import OpenAIModelProfile
++
++            provider_name, model_name = parse_model_id(model)
++            if provider_name != "openai-chat":
++                raise ValueError(
++                    "--no-send-back-thinking is only implemented for "
++                    f"'openai-chat:' models, got {model!r}"
++                )
++            api_model = OpenAIChatModel(
++                model_name,
++                provider=_provider_factory(provider_name),
++                profile=OpenAIModelProfile(openai_chat_send_back_thinking_parts=False),
++            )
+         api_timeout_s = planner_timeout_s
+         if api_timeout_s is None:
+             api_timeout_s = int(os.environ.get("CELL_TIMEOUT_S", "1200"))
+@@ -176,6 +215,7 @@ def build_planner(
+             dashboard_events=dashboard_events,
+             no_images=no_images,
+             timeout_s=api_timeout_s,
++            sampling=sampling,
+         )
+     if planner_type == "claude_code":
+         from rpent.planner.claude_code import ClaudeCodePlanner
+diff --git a/rpent/reward/__init__.py b/rpent/reward/__init__.py
+new file mode 100644
+index 0000000..6b03c5e
+--- /dev/null
++++ b/rpent/reward/__init__.py
+@@ -0,0 +1,26 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Simulation-truth facts, candidate-reward rules and their consumption.
++
++Three layers with explicit boundaries:
++
++* :mod:`rpent.reward.facts` -- what happened (goal predicates before / after
++  every state-advancing tool call, object identities, evidence validity).
++  Written by the toolkit, read by nobody inside the episode.
++* :mod:`rpent.reward.rules` -- a versioned, explicit configuration that turns
++  facts into *candidate* rewards. Nothing here is a training default.
++* :mod:`rpent.reward.consume` -- a framework-free reader that gives a trainer
++  the terminal reward and the per-tool-call candidates of an episode.
++"""
+diff --git a/rpent/reward/consume.py b/rpent/reward/consume.py
+new file mode 100644
+index 0000000..94a1e38
+--- /dev/null
++++ b/rpent/reward/consume.py
+@@ -0,0 +1,345 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Consumption layer: give a trainer an episode's terminal reward and the
++per-tool-call / per-planner-turn candidate rewards, without any training
++framework dependency.
++
++Joining facts to the planner transcript
++---------------------------------------
++The recorder logs one ``tool_call`` row per call the toolkit dispatched, in
++completion order. The transcript (``transcript_*.json``) holds one
++``role="tool"`` message per call, also in completion order, each carrying the
++``tool_call_id`` of the ``tool_use`` block of some assistant turn. Both lists
++are therefore aligned 1:1 after dropping the transcript's ``read_image``
++calls (a planner-side tool the toolkit never sees); names are checked on
++every pair and the join stops trusting itself at the first mismatch.
++
++The assistant turn index equals the request index of the RL proxy records
++(``rl_turns/turn_NNN.json.gz``): one request, one assistant message.
++"""
++
++from __future__ import annotations
++
++import json
++import math
++from pathlib import Path
++from typing import Any
++
++from rpent.reward.facts import REF_FILE_NAME
++from rpent.reward.rules import candidates as _candidates
++
++BUSY_ERROR = "another tool operation is still active"
++#: Tools the planner loop serves itself (rpent/planner/api_loop.py _make_image_reader);
++#: they never reach the toolkit, so they leave no fact row
++PLANNER_SIDE_TOOLS = frozenset({"read_image"})
++#: off = ignore facts; shadow = report only; on = episode reward + candidate
++#: total (one advantage per episode); turn = terminal RLOO advantage plus a
++#: per-turn standardised correction (rpent/reward/turn_advantage.py)
++MODES = ("off", "shadow", "on", "turn")
++
++
++def find_truth_file(episode_dir: Path, truth_root: Path | None = None) -> Path | None:
++    """Locate the truth JSONL of the episode recorded in ``episode_dir``."""
++    ref_path = Path(episode_dir) / REF_FILE_NAME
++    if not ref_path.is_file():
++        return None
++    try:
++        ref = json.loads(ref_path.read_text())
++    except ValueError:
++        return None
++    name = ref.get("file")
++    cell = ref.get("cell_key")
++    if not name or not cell:
++        return None
++    roots = [Path(truth_root)] if truth_root else []
++    roots += [p / "_truth" for p in Path(episode_dir).resolve().parents]
++    for root in roots:
++        cand = root / cell / name
++        if cand.is_file():
++            return cand
++    return None
++
++
++def read_rows(path: Path) -> list[dict[str, Any]]:
++    rows = []
++    with Path(path).open() as f:
++        for line in f:
++            line = line.strip()
++            if line:
++                rows.append(json.loads(line))
++    return rows
++
++
++def episode_truth(episode_dir: Path, truth_root: Path | None = None) -> dict[str, Any] | None:
++    """Parsed truth record of one episode, or None when there is none."""
++    path = find_truth_file(episode_dir, truth_root)
++    if path is None:
++        return None
++    rows = read_rows(path)
++    start = next((r for r in rows if r.get("kind") == "episode_start"), None)
++    end = next((r for r in rows if r.get("kind") == "episode_end"), None)
++    return {
++        "path": str(path),
++        "rows": rows,
++        "start": start,
++        "end": end,
++        "complete": end is not None,
++        "goal_support": (start or {}).get("goal", {}).get("support", "unknown"),
++        "events": [r for r in rows if r.get("kind") == "event"],
++        "tool_calls": [r for r in rows if r.get("kind") == "tool_call"],
++        "errors": [r for r in rows if r.get("kind") == "error"],
++    }
++
++
++def join_transcript(transcript: dict[str, Any], tool_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    """Attach ``turn`` (assistant message index) and ``tool_use_id`` to tool rows."""
++    messages = transcript.get("messages") or []
++    use_to_turn: dict[str, tuple[int, str]] = {}
++    turn = -1
++    for m in messages:
++        if m.get("role") == "assistant":
++            turn += 1
++            for block in m.get("content") or []:
++                if isinstance(block, dict) and block.get("type") == "tool_use" and block.get("id"):
++                    use_to_turn[block["id"]] = (turn, block.get("name"))
++    tool_msgs = [m for m in messages if m.get("role") == "tool" and m.get("name") != "read_image"]
++    out = []
++    trusted = True
++    for i, row in enumerate(tool_rows):
++        j = {"call_seq": row.get("call_seq"), "exec_seq": row.get("exec_seq"), "tool": row.get("tool"),
++             "turn": None, "tool_use_id": None, "join": "unmatched"}
++        if trusted and i < len(tool_msgs):
++            msg = tool_msgs[i]
++            if msg.get("name") == row.get("tool"):
++                tid = msg.get("tool_call_id")
++                j["tool_use_id"] = tid
++                info = use_to_turn.get(tid)
++                if info is not None:
++                    j["turn"] = info[0]
++                    j["join"] = "exact"
++                else:
++                    j["join"] = "no_tool_use"
++            else:
++                trusted = False
++                j["join"] = f"name_mismatch({msg.get('name')})"
++        out.append(j)
++    return out
++
++
++def episode_candidates(
++    episode_dir: Path,
++    rules: dict[str, Any] | None,
++    *,
++    truth_root: Path | None = None,
++    transcript: dict[str, Any] | None = None,
++) -> dict[str, Any]:
++    """Candidates of one episode: per exec call, per planner turn, total."""
++    truth = episode_truth(episode_dir, truth_root)
++    if truth is None:
++        return {"found": False, "valid": False, "total": 0.0, "per_turn": {}, "goal_support": "unknown"}
++    out: dict[str, Any] = {
++        "found": True,
++        "path": truth["path"],
++        "complete": truth["complete"],
++        "goal_support": truth["goal_support"],
++        "n_events": len(truth["events"]),
++        "n_errors": len(truth["errors"]),
++        "event_counts": _count(truth["events"]),
++    }
++    if rules is None:
++        out.update({"valid": False, "total": 0.0, "per_turn": {}, "candidates": None})
++        return out
++    cand = _candidates(truth["events"], rules, goal_support=truth["goal_support"])
++    if not truth["complete"]:
++        cand["valid"] = False
++        cand["notes"].append("truth record has no episode_end (episode did not close cleanly)")
++        cand["per_call"], cand["total"] = {}, 0.0
++    out["candidates"] = cand
++    out["valid"] = cand["valid"]
++    out["total"] = cand["total"]
++    if transcript is None:
++        tr = sorted(Path(episode_dir).glob("transcript_*.json"))
++        if tr:
++            try:
++                transcript = json.loads(tr[0].read_text())
++            except ValueError:
++                transcript = None
++    per_turn: dict[int, float] = {}
++    join_status: dict[str, int] = {}
++    if transcript is not None and cand["valid"]:
++        joins = join_transcript(transcript, truth["tool_calls"])
++        exec_to_turn = {j["exec_seq"]: j["turn"] for j in joins if j["exec_seq"] is not None}
++        for j in joins:
++            join_status[j["join"]] = join_status.get(j["join"], 0) + 1
++        for seq_s, v in cand["per_call"].items():
++            t = exec_to_turn.get(int(seq_s))
++            if t is None:
++                join_status["candidate_without_turn"] = join_status.get("candidate_without_turn", 0) + 1
++                continue
++            per_turn[t] = per_turn.get(t, 0.0) + v
++    out["per_turn"] = {str(k): round(v, 9) for k, v in sorted(per_turn.items())}
++    out["join_status"] = join_status
++    return out
++
++
++def _proxy_turn_ids(episode_dir: Path) -> tuple[list[dict[str, Any]], str | None]:
++    """Per proxy record (= planner decision turn): the tool_call ids it issued.
++
++    Returns ``(turns, error)``; ``turns[k] = {"file", "ids", "policy_version"}``.
++    """
++    import gzip
++
++    files = sorted((Path(episode_dir) / "rl_turns").glob("turn_*.json.gz"))
++    turns = []
++    seen: dict[str, int] = {}
++    for k, f in enumerate(files):
++        try:
++            rec = json.loads(gzip.decompress(f.read_bytes()))
++        except (OSError, ValueError) as exc:
++            return turns, f"unreadable proxy record {f.name}: {exc}"
++        if rec.get("turn_index") is not None and rec["turn_index"] != k:
++            return turns, f"proxy record {f.name} has turn_index {rec['turn_index']} at position {k}"
++        if not rec.get("policy_version"):
++            return turns, f"proxy record {f.name} has no policy_version"
++        calls = [tc for tc in ((rec.get("message") or {}).get("tool_calls") or []) if tc.get("id")]
++        ids = [tc["id"] for tc in calls]
++        names = [((tc.get("function") or {}).get("name")) for tc in calls]
++        for i in ids:
++            if i in seen:
++                return turns, f"tool_call_id {i} issued in two proxy records ({seen[i]}, {k})"
++            seen[i] = k
++        turns.append({"file": f.name, "ids": ids, "names": names, "policy_version": rec.get("policy_version")})
++    return turns, None
++
++
++UNKNOWN_TOOL_PREFIX = "Unknown tool name:"
++
++
++def _unknown_tool_calls(episode_dir: Path, ids: list[str]) -> set[str]:
++    """ids among `ids` whose tool message in the transcript is the planner loop's unknown-tool rejection"""
++    trs = sorted(p for p in episode_dir.glob("transcript_*.json") if ".stale_" not in p.as_posix())
++    if not trs:
++        return set()
++    try:
++        messages = json.loads(trs[0].read_text()).get("messages") or []
++    except (OSError, ValueError):
++        return set()
++    want = set(ids); out = set()
++    for m in messages:
++        if m.get("role") == "tool" and m.get("tool_call_id") in want and str(m.get("content", "")).lstrip().startswith(UNKNOWN_TOOL_PREFIX):
++            out.add(m["tool_call_id"])
++    return out
++
++
++def turn_signals(
++    episode_dir: Path, rules: dict[str, Any], *, truth_root: Path | None = None
++) -> dict[str, Any]:
++    """Process signal s_t of every planner decision turn of one episode.
++
++    Strict join for training: every executed state-advancing call must carry
++    a ``tool_call_id`` that appears in exactly one proxy record; the record's
++    position is the turn. Anything else makes the episode unusable
++    (``ok=False`` with ``reason``); order-based matching is never used here.
++    """
++    truth = episode_truth(episode_dir, truth_root)
++    if truth is None:
++        return {"ok": False, "reason": "no truth record"}
++    if not truth["complete"]:
++        return {"ok": False, "reason": "truth record has no episode_end"}
++    if truth["goal_support"] != "supported":
++        return {"ok": False, "reason": f"goal support {truth['goal_support']}"}
++    # Training never treats "could not read" as "nothing happened", whatever the rules'
++    # unknown_policy says: any unknown value, failed probe or recorder error disqualifies.
++    unknown = [e for e in truth["events"] if e.get("event") == "unknown"]
++    if unknown:
++        return {"ok": False, "reason": f"{len(unknown)} unknown predicate value(s), first at call {unknown[0].get('tool_call_seq')}"}
++    bad_probes = [r for r in truth["rows"] if r.get("kind") == "probe" and (not r.get("ok") or r.get("atom_errors"))]
++    if bad_probes:
++        return {"ok": False, "reason": f"{len(bad_probes)} failed probe(s): {bad_probes[0].get('error') or bad_probes[0].get('atom_errors')}"}
++    if truth["errors"]:
++        return {"ok": False, "reason": f"{len(truth['errors'])} recorder error(s): {truth['errors'][0].get('where')}"}
++    cand = _candidates(truth["events"], rules, goal_support=truth["goal_support"])
++    if not cand["valid"]:
++        return {"ok": False, "reason": "candidates invalid: " + "; ".join(cand["notes"])}
++    turns, err = _proxy_turn_ids(episode_dir)
++    if err:
++        return {"ok": False, "reason": err}
++    if not turns:
++        return {"ok": False, "reason": "no proxy records"}
++    id_to_turn = {i: k for k, t in enumerate(turns) for i in t["ids"]}
++    # Reverse completeness: every call the model issued for a toolkit tool must have left a
++    # tool_call row (executed or rejected). Only the planner-side read_image tool is exempt.
++    truth_ids = {r.get("tool_call_id") for r in truth["tool_calls"] if r.get("tool_call_id")}
++    issued = {i: name for t in turns for i, name in zip(t["ids"], t["names"])}
++    missing = sorted(i for i, name in issued.items() if name not in PLANNER_SIDE_TOOLS and i not in truth_ids)
++    # A call to a tool name that does not exist never reaches the toolkit: the planner loop answers it with
++    # "Unknown tool name: ..." and nothing moves. The transcript proves that (the tool message of that id), so such a
++    # call is a zero-event call, not missing data. Any other missing record still blocks.
++    rejected_unknown = _unknown_tool_calls(episode_dir, missing) if missing else set()
++    missing = [i for i in missing if i not in rejected_unknown]
++    if missing:
++        return {"ok": False, "reason": f"{len(missing)} model-issued call(s) without a toolkit record, first {missing[0]} ({issued[missing[0]]})"}
++    stray = sorted(truth_ids - set(issued))
++    if stray:
++        return {"ok": False, "reason": f"{len(stray)} toolkit record(s) whose tool_call_id no proxy record issued, first {stray[0]}"}
++    exec_to_id: dict[int, str | None] = {}
++    exec_rows = [row for row in truth["tool_calls"] if row.get("executed") and row.get("exec_seq") is not None]
++    for row in exec_rows:
++        exec_to_id[int(row["exec_seq"])] = row.get("tool_call_id")
++    if len(exec_to_id) != len(exec_rows):
++        return {"ok": False, "reason": "two tool_call rows share an exec_seq"}
++    s = [0.0] * len(turns)
++    n_exec = 0
++    for seq, tid in exec_to_id.items():
++        n_exec += 1
++        if not tid:
++            return {"ok": False, "reason": f"executed call {seq} has no tool_call_id"}
++        if tid not in id_to_turn:
++            return {"ok": False, "reason": f"tool_call_id {tid} of call {seq} not in any proxy record"}
++        s[id_to_turn[tid]] += float(cand["per_call"].get(str(seq), 0.0))
++    if any(not math.isfinite(v) for v in s):
++        return {"ok": False, "reason": "non-finite process signal"}
++    # every credited call must have been executed through the toolkit (strict, gates training)
++    n_events_credited = sum(1 for k in cand["per_call"] if int(k) in exec_to_id)
++    if n_events_credited != len(cand["per_call"]):
++        return {"ok": False, "reason": "candidate on a call that has no tool_call row"}
++    return {
++        "ok": True, "n_turns": len(turns), "s": s, "n_exec_calls": n_exec, "rejected_unknown_tool_calls": len(rejected_unknown),
++        "rules_version": cand["rules_version"], "total": cand["total"],
++        "policy_versions": sorted({t["policy_version"] for t in turns if t["policy_version"]}),
++        "pos_turns": [k for k, v in enumerate(s) if v > 0], "neg_turns": [k for k, v in enumerate(s) if v < 0],
++    }
++
++
++def episode_reward(terminal: float, cand: dict[str, Any] | None, mode: str) -> float:
++    """Effective episode reward under a consumption mode.
++
++    ``off`` / ``shadow``: the terminal reward, unchanged.
++    ``on``: terminal + the candidates' total when they are valid; the terminal
++    reward is never part of the candidates, so nothing is counted twice.
++    """
++    if mode not in MODES:
++        raise ValueError(f"mode must be one of {MODES}")
++    if mode != "on" or not cand or not cand.get("valid"):
++        return float(terminal)
++    return float(terminal) + float(cand.get("total", 0.0))
++
++
++def _count(events: list[dict[str, Any]]) -> dict[str, int]:
++    c: dict[str, int] = {}
++    for ev in events:
++        k = f"{ev.get('scope')}:{ev.get('event')}"
++        c[k] = c.get(k, 0) + 1
++    return dict(sorted(c.items()))
+diff --git a/rpent/reward/facts.py b/rpent/reward/facts.py
+new file mode 100644
+index 0000000..56cf02d
+--- /dev/null
++++ b/rpent/reward/facts.py
+@@ -0,0 +1,735 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Fact layer: goal specification, predicate transitions, episode record.
++
++Facts are derived only from the environment's own goal check (the probe
++returned by ``env.goal_probe``), never from the planner's text, the VLA's
++``success`` heuristics or file names.
++
++Event vocabulary (per goal atom and for the whole goal):
++
++``initial_satisfied``  true at the first observation of a segment
++``achieved``           false -> true for the first time in the segment
++``holding``            true -> true
++``broken``             true -> false
++``reachieved``         false -> true after a ``broken``
++``unknown``            a value could not be read (probe error)
++``drift``              the value changed between two tool calls although
++                       no state-advancing tool ran (evidence problem)
++``unsupported``        the atom's predicate is not one we understand;
++                       its truth is still recorded, no reward event is
++                       ever derived from it
++
++The recorder keeps everything in memory during the episode and writes one
++JSONL file at ``close()`` into a root *outside* the planner's output
++directory. Nothing is written while the planner is running, so no file tool
++can list or read it, whatever the knowledge profile.
++"""
++
++from __future__ import annotations
++
++import hashlib
++import json
++import os
++import re
++import socket
++import threading
++import time
++import traceback
++import uuid
++from collections.abc import Callable
++from dataclasses import dataclass, field
++from pathlib import Path
++from typing import Any
++
++from rpent.tools.call_context import current_call
++from rpent.utils.logging import get_logger
++
++logger = get_logger("sim_truth")
++
++SCHEMA = "sim_truth/1"
++REF_FILE_NAME = "sim_truth_ref.json"
++#: Environment variable that switches the recorder on (the directory the
++#: JSONL files go to). Unset = recorder off = harness behaviour unchanged.
++ROOT_ENV = "RPENT_SIM_TRUTH_ROOT"
++
++EVENT_INITIAL = "initial_satisfied"
++EVENT_ACHIEVED = "achieved"
++EVENT_HOLDING = "holding"
++EVENT_BROKEN = "broken"
++EVENT_REACHIEVED = "reachieved"
++EVENT_UNKNOWN = "unknown"
++EVENT_DRIFT = "drift"
++EVENT_UNSUPPORTED = "unsupported"
++GOAL_SCOPE = "goal"
++ATOM_SCOPE = "atom"
++
++_CELL_KEY = re.compile(
++    r"(?P<suite>libero_[a-z0-9_]+)/task_(?P<task>\d+)/seed_(?P<seed>\d+)(?:/attempt_(?P<attempt>\d+))?/?$"
++)
++
++
++def args_digest(args: dict[str, Any] | None) -> str:
++    """Stable digest of a tool's input dict (sorted keys, default=str)."""
++    return hashlib.sha1(
++        json.dumps(args or {}, sort_keys=True, default=str, separators=(",", ":")).encode()
++    ).hexdigest()[:16]
++
++
++def parse_cell_key(output_dir: str | os.PathLike | None) -> dict[str, Any]:
++    """``<suite>/task_XX/seed_XXX[/attempt_KK]`` from an output path, if present."""
++    if output_dir is None:
++        return {}
++    m = _CELL_KEY.search(Path(output_dir).as_posix())
++    if not m:
++        return {}
++    out: dict[str, Any] = {"suite": m["suite"], "task": int(m["task"]), "seed": int(m["seed"])}
++    if m["attempt"] is not None:
++        out["attempt"] = int(m["attempt"])
++    out["cell_key"] = "/".join(
++        [m["suite"], f"task_{out['task']:02d}", f"seed_{out['seed']:03d}"]
++        + ([f"attempt_{out['attempt']:02d}"] if "attempt" in out else [])
++    )
++    return out
++
++
++# ---------------------------------------------------------------------------
++# Goal specification
++# ---------------------------------------------------------------------------
++
++
++@dataclass
++class Atom:
++    id: str
++    pred: str
++    args: list[str]
++    support: str  # supported | unsupported_predicate | unsupported_arity
++
++    @property
++    def supported(self) -> bool:
++        return self.support == "supported"
++
++    @property
++    def object(self) -> str | None:
++        return self.args[0] if self.args else None
++
++    @property
++    def target(self) -> str | None:
++        return self.args[1] if len(self.args) > 1 else None
++
++    def to_dict(self) -> dict[str, Any]:
++        return {"id": self.id, "pred": self.pred, "args": list(self.args), "support": self.support}
++
++
++@dataclass
++class GoalSpec:
++    """The task goal as the environment evaluates it."""
++
++    atoms: list[Atom]
++    goal_state: list[list[str]]
++    bddl_file: str | None = None
++    problem_name: str | None = None
++    language: str | None = None
++    task_language: str | None = None
++    regions: dict[str, dict[str, Any]] = field(default_factory=dict)
++    objects: dict[str, list[str]] = field(default_factory=dict)
++    fixtures: dict[str, list[str]] = field(default_factory=dict)
++    probe_ok: bool = True
++    probe_error: str | None = None
++
++    @classmethod
++    def from_probe(cls, probe: dict[str, Any] | None) -> GoalSpec:
++        if not isinstance(probe, dict) or not probe.get("ok"):
++            return cls(
++                atoms=[],
++                goal_state=[],
++                probe_ok=False,
++                probe_error=(probe or {}).get("error", "no probe") if isinstance(probe, dict) else "no probe",
++            )
++        atoms = [
++            Atom(id=a["id"], pred=a["pred"], args=list(a["args"]), support=a.get("support", "unsupported_predicate"))
++            for a in probe.get("atoms", [])
++        ]
++        return cls(
++            atoms=atoms,
++            goal_state=[list(a) for a in probe.get("goal_state", [])],
++            bddl_file=probe.get("bddl_file"),
++            problem_name=probe.get("problem_name"),
++            language=probe.get("language"),
++            task_language=probe.get("task_language"),
++            regions=dict(probe.get("regions") or {}),
++            objects={k: list(v) for k, v in (probe.get("objects") or {}).items()},
++            fixtures={k: list(v) for k, v in (probe.get("fixtures") or {}).items()},
++        )
++
++    @property
++    def support(self) -> str:
++        """``supported`` only when the goal exists and every atom is understood."""
++        if not self.probe_ok:
++            return "unknown"
++        if not self.atoms:
++            return "unsupported_empty_goal"
++        if all(a.supported for a in self.atoms):
++            return "supported"
++        return "unsupported"
++
++    def category_of(self, instance: str) -> str | None:
++        for cat, names in self.objects.items():
++            if instance in names:
++                return cat
++        for cat, names in self.fixtures.items():
++            if instance in names:
++                return cat
++        return None
++
++    def same_category_instances(self, instance: str) -> list[str]:
++        cat = self.category_of(instance)
++        if cat is None:
++            return []
++        return [n for n in self.objects.get(cat, []) + self.fixtures.get(cat, []) if n != instance]
++
++    def region_target(self, region: str) -> str | None:
++        return (self.regions.get(region) or {}).get("target")
++
++    def to_dict(self) -> dict[str, Any]:
++        return {
++            "support": self.support,
++            "probe_ok": self.probe_ok,
++            "probe_error": self.probe_error,
++            "bddl_file": self.bddl_file,
++            "problem_name": self.problem_name,
++            "language": self.language,
++            "task_language": self.task_language,
++            "goal_state": self.goal_state,
++            "atoms": [a.to_dict() for a in self.atoms],
++            "regions": self.regions,
++            "objects": self.objects,
++            "fixtures": self.fixtures,
++        }
++
++
++# ---------------------------------------------------------------------------
++# Predicate transitions
++# ---------------------------------------------------------------------------
++
++
++def _atom_values(probe: dict[str, Any] | None, spec: GoalSpec) -> dict[str, bool | None]:
++    """atom id -> truth (None when unreadable)."""
++    values: dict[str, bool | None] = {a.id: None for a in spec.atoms}
++    if not isinstance(probe, dict) or not probe.get("ok"):
++        return values
++    for a in probe.get("atoms", []):
++        if a.get("id") in values:
++            v = a.get("value")
++            values[a["id"]] = None if v is None else bool(v)
++    return values
++
++
++def _goal_value(probe: dict[str, Any] | None) -> bool | None:
++    if not isinstance(probe, dict) or not probe.get("ok"):
++        return None
++    v = probe.get("check_success")
++    return None if v is None else bool(v)
++
++
++@dataclass
++class _Track:
++    last: bool | None = None
++    ever_true: bool = False
++    achieved_count: int = 0
++    broken_count: int = 0
++
++
++class PredicateTracker:
++    """Turn consecutive probes of one segment into events.
++
++    A *segment* is one attempt on one initial state; ``reset`` starts a new one
++    and the tracker forgets everything (no event may survive a reset).
++    """
++
++    def __init__(self, spec: GoalSpec):
++        self.spec = spec
++        self.segment = 0
++        self._tracks: dict[str, _Track] = {}
++        self._goal = _Track()
++        self._started = False
++
++    def _keys(self) -> list[tuple[str, str, bool]]:
++        keys = [(ATOM_SCOPE, a.id, a.supported) for a in self.spec.atoms]
++        keys.append((GOAL_SCOPE, GOAL_SCOPE, self.spec.support == "supported"))
++        return keys
++
++    def _track(self, scope: str, key: str) -> _Track:
++        if scope == GOAL_SCOPE:
++            return self._goal
++        return self._tracks.setdefault(key, _Track())
++
++    def new_segment(self) -> None:
++        self.segment += 1
++        self._tracks = {}
++        self._goal = _Track()
++        self._started = False
++
++    def start(self, probe: dict[str, Any] | None, *, tool_call_seq: int | None = None) -> list[dict[str, Any]]:
++        """Initial observation of the segment."""
++        events: list[dict[str, Any]] = []
++        values = _atom_values(probe, self.spec)
++        values[GOAL_SCOPE] = _goal_value(probe)
++        for scope, key, supported in self._keys():
++            t = self._track(scope, key)
++            v = values.get(key)
++            t.last = v
++            if not supported:
++                events.append(self._event(scope, key, EVENT_UNSUPPORTED, None, v, tool_call_seq, None))
++                continue
++            if v is None:
++                events.append(self._event(scope, key, EVENT_UNKNOWN, None, None, tool_call_seq, None))
++            elif v:
++                t.ever_true = True
++                events.append(self._event(scope, key, EVENT_INITIAL, None, True, tool_call_seq, None))
++        self._started = True
++        return events
++
++    def observe(
++        self,
++        pre: dict[str, Any] | None,
++        post: dict[str, Any] | None,
++        *,
++        tool_call_seq: int,
++        env_steps: tuple[int | None, int | None],
++    ) -> list[dict[str, Any]]:
++        """Events of one state-advancing tool call (probe before / after)."""
++        if not self._started:
++            events = self.start(pre, tool_call_seq=tool_call_seq)
++        else:
++            events = []
++        pre_v = _atom_values(pre, self.spec)
++        pre_v[GOAL_SCOPE] = _goal_value(pre)
++        post_v = _atom_values(post, self.spec)
++        post_v[GOAL_SCOPE] = _goal_value(post)
++        for scope, key, supported in self._keys():
++            if not supported:
++                continue
++            t = self._track(scope, key)
++            before, after = pre_v.get(key), post_v.get(key)
++            if before is not None and t.last is not None and before != t.last:
++                # the world changed with no state-advancing tool in between
++                events.append(self._event(scope, key, EVENT_DRIFT, t.last, before, tool_call_seq, env_steps))
++            if before is None or after is None:
++                events.append(self._event(scope, key, EVENT_UNKNOWN, before, after, tool_call_seq, env_steps))
++                t.last = after if after is not None else (before if before is not None else t.last)
++                continue
++            if not before and after:
++                name = EVENT_REACHIEVED if t.broken_count > 0 or t.ever_true else EVENT_ACHIEVED
++                t.achieved_count += 1
++                t.ever_true = True
++                events.append(self._event(scope, key, name, before, after, tool_call_seq, env_steps))
++            elif before and after:
++                events.append(self._event(scope, key, EVENT_HOLDING, before, after, tool_call_seq, env_steps))
++            elif before and not after:
++                t.broken_count += 1
++                events.append(self._event(scope, key, EVENT_BROKEN, before, after, tool_call_seq, env_steps))
++            t.last = after
++        return events
++
++    def _event(
++        self,
++        scope: str,
++        key: str,
++        name: str,
++        before: bool | None,
++        after: bool | None,
++        tool_call_seq: int | None,
++        env_steps: tuple[int | None, int | None] | None,
++    ) -> dict[str, Any]:
++        return {
++            "kind": "event",
++            "segment": self.segment,
++            "scope": scope,
++            "atom_id": key,
++            "event": name,
++            "before": before,
++            "after": after,
++            "tool_call_seq": tool_call_seq,
++            "env_steps": list(env_steps) if env_steps else None,
++        }
++
++
++# ---------------------------------------------------------------------------
++# Episode recorder
++# ---------------------------------------------------------------------------
++
++
++class SimTruthRecorder:
++    """Collect probes, events and tool-call rows of one episode; write at close.
++
++    Every public method swallows its own exceptions: a recorder failure is
++    logged and recorded as an ``error`` row, it never changes what the
++    planner sees or whether the tool call happens.
++    """
++
++    def __init__(
++        self,
++        *,
++        root: str | os.PathLike | None,
++        probe_fn: Callable[[], dict[str, Any]],
++        done_flags_fn: Callable[[], tuple[bool, bool]] | None = None,
++        output_dir: str | os.PathLike | None = None,
++        ids: dict[str, Any] | None = None,
++        clock: Callable[[], float] = time.time,
++        file_tools_confined: bool | None = None,
++        planner_read_roots: list[str | os.PathLike] | None = None,
++    ) -> None:
++        self._root = Path(root) if root else None
++        self._probe_fn = probe_fn
++        self._done_flags_fn = done_flags_fn or (lambda: (False, False))
++        self._output_dir = Path(output_dir) if output_dir else None
++        # isolation inputs: whether the planner's file tools are confined to
++        # known roots, and which roots those are (resolved before comparing)
++        self._file_tools_confined = file_tools_confined
++        self._planner_read_roots = [Path(p) for p in (planner_read_roots or [])]
++        self.disabled_reason: str | None = None
++        self._clock = clock
++        self._lock = threading.RLock()
++        self._local = threading.local()
++        self.episode_uid = uuid.uuid4().hex
++        self.ids: dict[str, Any] = {
++            **parse_cell_key(output_dir),
++            "output_dir": str(output_dir) if output_dir else None,
++            "policy_version": os.environ.get("RL_POLICY_VERSION"),
++            "code_sha": os.environ.get("CODE_SHA"),
++            "batch": os.environ.get("BATCH"),
++            "host": socket.gethostname(),
++            "pid": os.getpid(),
++        }
++        if ids:
++            self.ids.update({k: v for k, v in ids.items() if v is not None})
++        self.rows: list[dict[str, Any]] = []
++        self.spec: GoalSpec | None = None
++        self.tracker: PredicateTracker | None = None
++        self._probe_seq = 0
++        self._call_seq = 0  # every tool call dispatched through the toolkit
++        self._exec_seq = 0  # state-advancing handlers actually executed
++        self._pending: dict[int, tuple[str, dict[str, Any] | None, float]] = {}
++        self._closed = False
++        self._started = False
++        self.written_path: Path | None = None
++
++    # -- helpers -----------------------------------------------------------
++
++    @property
++    def enabled(self) -> bool:
++        return self._root is not None
++
++    def _append(self, row: dict[str, Any]) -> None:
++        row.setdefault("t", round(self._clock(), 3))
++        with self._lock:
++            self.rows.append(row)
++
++    def _guard(self, what: str, fn: Callable[[], Any], default: Any = None) -> Any:
++        try:
++            return fn()
++        except Exception as exc:  # noqa: BLE001 - recorder must never raise
++            logger.warning("sim-truth %s failed: %s", what, exc)
++            self._append({"kind": "error", "where": what, "error": f"{type(exc).__name__}: {exc}",
++                          "traceback": traceback.format_exc()})
++            return default
++
++    def _probe(self, phase: str, tool_call_seq: int | None) -> dict[str, Any] | None:
++        try:
++            probe = self._probe_fn()
++        except Exception as exc:  # noqa: BLE001
++            probe = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
++        if not isinstance(probe, dict):
++            probe = {"ok": False, "error": f"probe returned {type(probe).__name__}"}
++        self._probe_seq += 1
++        term, trunc = self._guard("done_flags", self._done_flags_fn, (None, None))
++        self._append({
++            "kind": "probe",
++            "probe_seq": self._probe_seq,
++            "phase": phase,
++            "tool_call_seq": tool_call_seq,
++            "ok": bool(probe.get("ok")),
++            "error": probe.get("error"),
++            "elapsed_steps": probe.get("elapsed_steps"),
++            "check_success": probe.get("check_success"),
++            "atoms": {a.get("id"): a.get("value") for a in probe.get("atoms", []) if a.get("id")},
++            "atom_errors": {a["id"]: a["error"] for a in probe.get("atoms", []) if a.get("error")},
++            "client_terminated": term,
++            "client_truncated": trunc,
++            "object_positions": self._goal_object_positions(probe),
++        })
++        return probe
++
++    def _goal_object_positions(self, probe: dict[str, Any]) -> dict[str, Any]:
++        pos = probe.get("object_positions") or {}
++        if self.spec is None:
++            return pos
++        wanted = {n for a in self.spec.atoms for n in a.args}
++        wanted |= {t for r in self.spec.regions.values() for t in [r.get("target")] if t}
++        return {k: v for k, v in pos.items() if k in wanted or any(k.startswith(w) for w in wanted)}
++
++    # -- isolation -----------------------------------------------------------
++
++    def isolation_problems(self) -> list[str]:
++        """Why recording would be unsafe here (empty = safe).
++
++        Paths are resolved (symlinks followed) before comparison. Recording is
++        refused, not merely warned about, when the planner's file tools are
++        not confined, when the truth root lies under a planner-readable root
++        or under the run's output directory, or when the output directory
++        lies under the truth root. There is no override switch.
++        """
++        problems: list[str] = []
++        if self._root is None:
++            return problems
++        if self._file_tools_confined is not True:
++            problems.append(
++                "planner file tools are not confined to known roots "
++                f"(confined={self._file_tools_confined!r}); refusing to record"
++            )
++        root = self._root.resolve()
++
++        def under(a: Path, b: Path) -> bool:
++            return a == b or b in a.parents
++
++        if self._output_dir is not None:
++            out = self._output_dir.resolve()
++            if under(root, out):
++                problems.append(f"truth root {root} is inside the planner's output dir {out}")
++            if under(out, root):
++                problems.append(f"output dir {out} is inside the truth root {root}")
++        for rr in self._planner_read_roots:
++            r = rr.resolve()
++            if under(root, r):
++                problems.append(f"truth root {root} is inside a planner-readable root {r}")
++        return problems
++
++    # -- lifecycle -----------------------------------------------------------
++
++    def start(self) -> None:
++        """Probe the initial state and open the record (segment 0).
++
++        Refuses (and switches itself off) when :meth:`isolation_problems`
++        reports anything; the harness then behaves exactly as with the
++        recorder disabled.
++        """
++        if not self.enabled or self._started:
++            return
++        try:
++            problems = self.isolation_problems()
++        except Exception as exc:  # noqa: BLE001 - an unresolvable path is a reason to refuse, not to abort the run
++            problems = [f"isolation check failed: {type(exc).__name__}: {exc}"]
++        if problems:
++            self.disabled_reason = "; ".join(problems)
++            logger.error("sim-truth recording refused: %s", self.disabled_reason)
++            self._root = None
++            return
++        self._started = True
++
++        def _do() -> None:
++            probe = self._probe("initial", None)
++            self.spec = GoalSpec.from_probe(probe)
++            self.tracker = PredicateTracker(self.spec)
++            self._append({
++                "kind": "episode_start",
++                "schema": SCHEMA,
++                "episode_uid": self.episode_uid,
++                "ids": dict(self.ids),
++                "goal": self.spec.to_dict(),
++                # package versions of the env_server side (liberopro / rlinf / robosuite / mujoco)
++                "versions": (probe or {}).get("versions") if isinstance(probe, dict) else None,
++            })
++            for ev in self.tracker.start(probe):
++                self._append(ev)
++
++        self._guard("start", _do)
++
++    def new_segment(self, reason: str) -> None:
++        """The environment was reset to its initial state (explore-mode ``reset``)."""
++        if not self.enabled or self.tracker is None:
++            return
++
++        def _do() -> None:
++            self.tracker.new_segment()
++            self._append({"kind": "segment_start", "segment": self.tracker.segment, "reason": reason})
++            probe = self._probe("initial", None)
++            for ev in self.tracker.start(probe):
++                self._append(ev)
++
++        self._guard("new_segment", _do)
++
++    def reset_thread_state(self) -> None:
++        """Forget the exec_seq of an earlier call on this thread (call at the
++        start of every tool dispatch, so a rejected or failed call can never
++        be attributed to a previous execution)."""
++        self._local.exec_seq = None
++
++    def current_exec_seq(self) -> int | None:
++        return getattr(self._local, "exec_seq", None)
++
++    def begin_exec(self, name: str) -> int | None:
++        """Probe right before a state-advancing handler runs.
++
++        Called from the toolkit's ``_before_tool_call`` hook, i.e. inside the
++        exclusive tool operation, so the probe pair brackets exactly this
++        tool's environment steps. Returns the execution sequence number.
++        """
++        if not self.enabled:
++            return None
++        with self._lock:
++            self._exec_seq += 1
++            seq = self._exec_seq
++        self._local.exec_seq = seq
++        pre = self._guard("pre_probe", lambda: self._probe("pre", seq))
++        self._pending[seq] = (name, pre, self._clock())
++        return seq
++
++    def end_exec(self, seq: int | None, *, error: str | None, resets_segment: bool = False) -> None:
++        """Probe right after the handler returned or raised; derive events.
++
++        A segment-resetting tool (explore-mode ``reset``) yields no events of
++        its own: it does not act in the world, it starts a new attempt.
++        """
++        if not self.enabled or seq is None:
++            return
++        name, pre, t0 = self._pending.pop(seq, ("?", None, self._clock()))
++        post = self._guard("post_probe", lambda: self._probe("post", seq))
++        self._guard("events", lambda: self._emit(seq, pre, post, t0, error, skip_events=resets_segment))
++        if resets_segment and error is None:
++            self.new_segment(reason=name)
++
++    def _emit(self, seq: int, pre: dict | None, post: dict | None, t0: float, error: str | None, *, skip_events: bool = False) -> None:
++        steps = (
++            (pre or {}).get("elapsed_steps") if isinstance(pre, dict) else None,
++            (post or {}).get("elapsed_steps") if isinstance(post, dict) else None,
++        )
++        if self.tracker is None:
++            self.spec = GoalSpec.from_probe(pre if (pre or {}).get("ok") else post)
++            self.tracker = PredicateTracker(self.spec)
++        events = [] if skip_events else self.tracker.observe(pre, post, tool_call_seq=seq, env_steps=steps)
++        for ev in events:
++            self._append(ev)
++        self._append({
++            "kind": "exec",
++            "exec_seq": seq,
++            "segment": self.tracker.segment,
++            "env_steps": list(steps),
++            "handler_error": error,
++            "handler_elapsed_s": round(self._clock() - t0, 3),
++            "n_events": len(events),
++        })
++
++    def note_call(
++        self,
++        name: str,
++        args: dict[str, Any] | None,
++        *,
++        env_advancing: bool,
++        result: dict[str, Any] | None,
++        elapsed_s: float | None = None,
++    ) -> None:
++        """One tool call as the toolkit dispatched it (executed or not)."""
++        if not self.enabled:
++            return
++
++        def _do() -> None:
++            with self._lock:
++                self._call_seq += 1
++                seq = self._call_seq
++            exec_seq = self.current_exec_seq()
++            self._local.exec_seq = None
++            call = current_call() or {}
++            res = result if isinstance(result, dict) else {}
++            # a state-advancing tool's own return value sits under log.result of
++            # the captured state (LiberoToolkit.get_env_state); read-only tools
++            # and rejected calls return their dict directly
++            log = res.get("log")
++            inner = log.get("result") if isinstance(log, dict) and isinstance(log.get("result"), dict) else res
++            err = res.get("error")
++            row = {
++                "kind": "tool_call",
++                "call_seq": seq,
++                # the provider's id of this call (pydantic-ai RunContext via
++                # rpent.tools.call_context); the only key used to join facts to
++                # proxy records and training samples. run_step is diagnostic.
++                "tool_call_id": call.get("tool_call_id"),
++                "run_step": call.get("run_step"),
++                "exec_seq": exec_seq if env_advancing else None,
++                "segment": self.tracker.segment if self.tracker else 0,
++                "tool": name,
++                "args_digest": args_digest(args),
++                "env_advancing": bool(env_advancing),
++                "executed": bool(env_advancing and exec_seq is not None),
++                "rejected_busy": bool(err) and "another tool operation is still active" in str(err),
++                "result_error": bool(err),
++                "interrupted": bool(res.get("interrupted")),
++                "state_capture_error": res.get("state_capture_error"),
++                "result_terminated": res.get("terminated"),
++                "result_truncated": res.get("truncated"),
++                # the VLA's own verdict (pi0_pick / pi0_doubled): evidence only,
++                # never a success criterion
++                "result_success_field": inner.get("success") if "success" in inner else None,
++                "elapsed_s": elapsed_s,
++            }
++            self._append(row)
++
++        self._guard("note_call", _do)
++
++    def close(self, *, terminated: bool | None = None, truncated: bool | None = None, reason: str = "close") -> Path | None:
++        """Write the record once. Returns the written path (or None)."""
++        if not self.enabled or self._closed:
++            return self.written_path
++        self._closed = True
++
++        def _do() -> Path | None:
++            self._append({
++                "kind": "episode_end",
++                "episode_uid": self.episode_uid,
++                "reason": reason,
++                "terminated": terminated,
++                "truncated": truncated,
++                "tool_calls": self._call_seq,
++                "advancing_executed": self._exec_seq,
++                "probes": self._probe_seq,
++                "segments": (self.tracker.segment + 1) if self.tracker else 0,
++                "goal_support": self.spec.support if self.spec else "unknown",
++            })
++            cell = self.ids.get("cell_key") or "uncategorised"
++            out_dir = self._root / cell
++            out_dir.mkdir(parents=True, exist_ok=True)
++            path = out_dir / f"{self.episode_uid}.jsonl"
++            tmp = path.with_name(f".{path.name}.tmp{os.getpid()}")
++            with self._lock:
++                rows = list(self.rows)
++            with tmp.open("w") as f:
++                for row in rows:
++                    f.write(json.dumps(row, default=str, separators=(",", ":")) + "\n")
++            os.replace(tmp, path)
++            self.written_path = path
++            if self._output_dir is not None:
++                # A pointer only (no facts): lets the consumer join the
++                # transcript in this directory to its truth file.
++                self._output_dir.mkdir(parents=True, exist_ok=True)
++                ref = self._output_dir / REF_FILE_NAME
++                ref_tmp = ref.with_name(f".{ref.name}.tmp{os.getpid()}")
++                ref_tmp.write_text(json.dumps({
++                    "schema": SCHEMA, "episode_uid": self.episode_uid, "cell_key": cell,
++                    "file": path.name,
++                }))
++                os.replace(ref_tmp, ref)
++            return path
++
++        return self._guard("close", _do)
+diff --git a/rpent/reward/rules.py b/rpent/reward/rules.py
+new file mode 100644
+index 0000000..a7cf386
+--- /dev/null
++++ b/rpent/reward/rules.py
+@@ -0,0 +1,171 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Reward layer: explicit, versioned rules turning fact events into candidates.
++
++There is deliberately no default recipe. A rules dict (or JSON file) must
++carry a ``version`` string and a ``values`` table; ``rules_example.json``
++next to this module shows the shape with every value at 0.
++
++Rules never see planner text, tool names or the terminal verdict. The
++terminal reward stays with the consumer (:mod:`rpent.reward.consume`), so
++candidates and terminal reward can never be added twice.
++"""
++
++from __future__ import annotations
++
++import json
++import math
++from pathlib import Path
++from typing import Any
++
++from rpent.reward.facts import (
++    ATOM_SCOPE,
++    EVENT_ACHIEVED,
++    EVENT_BROKEN,
++    EVENT_HOLDING,
++    EVENT_INITIAL,
++    EVENT_REACHIEVED,
++    EVENT_UNKNOWN,
++    GOAL_SCOPE,
++)
++
++EVENT_NAMES = (EVENT_INITIAL, EVENT_ACHIEVED, EVENT_HOLDING, EVENT_BROKEN, EVENT_REACHIEVED)
++SCOPES = (ATOM_SCOPE, GOAL_SCOPE, "both")
++UNKNOWN_POLICIES = ("zero", "invalidate")
++
++
++class RulesError(ValueError):
++    """The rules are malformed or incomplete."""
++
++
++def load_rules(source: str | Path | dict[str, Any]) -> dict[str, Any]:
++    """Load and validate a rules dict from a path or a dict."""
++    if isinstance(source, (str, Path)):
++        rules = json.loads(Path(source).read_text())
++    else:
++        rules = dict(source)
++    return validate_rules(rules)
++
++
++def validate_rules(rules: dict[str, Any]) -> dict[str, Any]:
++    if not isinstance(rules, dict):
++        raise RulesError("rules must be a JSON object")
++    version = rules.get("version")
++    if not isinstance(version, str) or not version.strip():
++        raise RulesError("rules need a non-empty 'version' string")
++    scope = rules.get("scope", ATOM_SCOPE)
++    if scope not in SCOPES:
++        raise RulesError(f"scope must be one of {SCOPES}, got {scope!r}")
++    values = rules.get("values")
++    if not isinstance(values, dict):
++        raise RulesError("rules need a 'values' table (event name -> number)")
++    unknown = set(values) - set(EVENT_NAMES)
++    if unknown:
++        raise RulesError(f"unknown event names in values: {sorted(unknown)}")
++    for name, v in values.items():
++        if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v)):
++            raise RulesError(f"values[{name!r}] must be a finite number or null")
++    if rules.get("unknown_policy", "zero") not in UNKNOWN_POLICIES:
++        raise RulesError(f"unknown_policy must be one of {UNKNOWN_POLICIES}")
++    cap = rules.get("per_key_cap")
++    if cap is not None and (isinstance(cap, bool) or not isinstance(cap, (int, float)) or not math.isfinite(cap) or cap < 0):
++        raise RulesError("per_key_cap must be a finite non-negative number or null")
++    net_undo = bool(rules.get("net_undo", True))
++    broken = values.get(EVENT_BROKEN)
++    out = {
++        "version": version,
++        "scope": scope,
++        "values": {name: (float(values.get(name)) if values.get(name) is not None else 0.0) for name in EVENT_NAMES},
++        "net_undo": net_undo,
++        # refund mode: a break takes back exactly what this key was paid since its
++        # last break (after caps), not the nominal 'achieved' value
++        "broken_refund": net_undo and broken is None,
++        "per_key_cap": float(cap) if cap is not None else None,
++        "unknown_policy": rules.get("unknown_policy", "zero"),
++        "require_supported_goal": bool(rules.get("require_supported_goal", True)),
++    }
++    if out["broken_refund"]:
++        out["values"][EVENT_BROKEN] = None  # marker: computed per event
++    return out
++
++
++def candidates(events: list[dict[str, Any]], rules: dict[str, Any], *, goal_support: str = "supported") -> dict[str, Any]:
++    """Candidate rewards per state-advancing tool call, from fact events.
++
++    Deterministic: the same events and the same rules give the same output.
++    Terminal success is not part of it.
++    """
++    rules = validate_rules(rules)
++    per_call: dict[int, float] = {}
++    per_key: dict[str, float] = {}        # net credit per key (what the episode holds)
++    paid_since_break: dict[str, float] = {}  # positive credit since the key's last break
++    last_refund: dict[str, float] = {}       # what the key's last break gave back (refund mode)
++    notes: list[str] = []
++    valid = True
++    if rules["require_supported_goal"] and goal_support != "supported":
++        valid = False
++        notes.append(f"goal support is {goal_support}; no candidates")
++    scopes = {ATOM_SCOPE, GOAL_SCOPE} if rules["scope"] == "both" else {rules["scope"]}
++    cap = rules["per_key_cap"]
++    for ev in events:
++        if ev.get("kind") != "event" or ev.get("scope") not in scopes:
++            continue
++        seq = ev.get("tool_call_seq")
++        name = ev.get("event")
++        if name == EVENT_UNKNOWN:
++            if rules["unknown_policy"] == "invalidate":
++                valid = False
++                notes.append(f"unknown value at call {seq} ({ev.get('atom_id')})")
++            continue
++        if name not in EVENT_NAMES or seq is None:
++            continue
++        key = f"{ev['scope']}:{ev.get('atom_id')}"
++        if name == EVENT_BROKEN and rules["broken_refund"]:
++            value = -paid_since_break.get(key, 0.0)   # give back exactly what was paid
++            last_refund[key] = -value
++            paid_since_break[key] = 0.0
++        else:
++            value = rules["values"][name]
++            if name == EVENT_REACHIEVED and rules["broken_refund"]:
++                # re-doing something can never earn more than its undoing took back; in
++                # particular breaking and fixing an initially satisfied atom (never paid) pays 0
++                value = min(value, last_refund.get(key, 0.0)) if value > 0 else value
++            if cap is not None and value > 0:
++                # the cap bounds the cumulative positive credit of a key
++                room = cap - per_key.get(key, 0.0)
++                value = max(0.0, min(value, room))
++            if value > 0:
++                paid_since_break[key] = paid_since_break.get(key, 0.0) + value
++            if name == EVENT_BROKEN:
++                paid_since_break[key] = 0.0
++        per_key[key] = per_key.get(key, 0.0) + value
++        if value != 0.0:
++            per_call[int(seq)] = per_call.get(int(seq), 0.0) + value
++    if not valid:
++        per_call = {}
++        per_key = {}
++    total = float(sum(per_call.values()))
++    if not all(math.isfinite(v) for v in per_call.values()) or not math.isfinite(total):
++        valid, per_call, per_key, total = False, {}, {}, 0.0
++        notes.append("non-finite candidate value")
++    return {
++        "rules_version": rules["version"],
++        "scope": rules["scope"],
++        "valid": valid,
++        "notes": notes,
++        "per_call": {str(k): round(v, 9) for k, v in sorted(per_call.items())},
++        "per_key": {k: round(v, 9) for k, v in sorted(per_key.items())},
++        "total": round(total, 9),
++    }
+diff --git a/rpent/reward/rules_example.json b/rpent/reward/rules_example.json
+new file mode 100644
+index 0000000..7c72cd6
+--- /dev/null
++++ b/rpent/reward/rules_example.json
+@@ -0,0 +1,16 @@
++{
++  "_doc": "Example shape of a candidate-reward rules file. Every value is 0 on purpose: the numbers are a decision, not a default. Copy, set a new version string, fill the values, and pass the file to rl/build_round_rpent.py --reward-rules. All numbers must be finite. Semantics of 'broken': with net_undo=true and broken=null (refund mode) a break gives back exactly what that atom was paid since its last break, after caps, so achieve->break always nets to 0 and a cycle nets to what the re-achievement pays; a numeric 'broken' is a plain penalty and is NOT a refund. per_key_cap bounds the cumulative positive credit of one atom over the whole episode; a positive 'holding' without per_key_cap grows with every tool call. scope 'goal' or 'both' double-counts the official success (build_round refuses them for --intermediate on/turn), and for single-atom goals 'atom' achieved coincides with success unless it is later broken.",
++  "version": "example-all-zero",
++  "scope": "atom",
++  "values": {
++    "initial_satisfied": 0.0,
++    "achieved": 0.0,
++    "holding": 0.0,
++    "broken": null,
++    "reachieved": 0.0
++  },
++  "net_undo": true,
++  "per_key_cap": null,
++  "unknown_policy": "zero",
++  "require_supported_goal": true
++}
+diff --git a/rpent/reward/turn_advantage.py b/rpent/reward/turn_advantage.py
+new file mode 100644
+index 0000000..acd6ba4
+--- /dev/null
++++ b/rpent/reward/turn_advantage.py
+@@ -0,0 +1,320 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Per-turn advantage corrections from simulation process signals
++(OPRL-style, simulator-adapted; pure functions, no framework).
++
++For one sampling group (same suite / task / seed, G episodes):
++
++    A_i          = R_i - mean_{j != i} R_j              (existing RLOO, terminal 0/1)
++    s_{i,t}      = candidate reward of planner turn t of episode i
++                   (sum of its executed tool calls' candidates; 0 when nothing
++                   happened, including read-only turns)
++    S_{i,t}      = clip((s_{i,t} - mu_g) / sigma_g, -c, c)
++                   mu_g, sigma_g over ALL turns of ALL valid episodes of the
++                   group (OPRL eq. 4: R_s = union of every step of the N
++                   trajectories); sigma_g < eps -> S = 0 for the whole group
++    A_{i,t}      = A_i + alpha * S_{i,t}
++
++What this is not: the terminal reward is never inside s, so it is counted
++once. Standardisation gives turns WITHOUT an event a negative correction
++whenever some turn in the group has a positive one (e.g. s = [0, 0.4, 0, 0]
++-> S = [-0.577, +1.732, -0.577, -0.577]); this is accepted deliberately and
++is why alpha is not taken from the paper.
++"""
++
++from __future__ import annotations
++
++import math
++from typing import Any
++
++EPS = 1e-8
++
++
++def standardize_group(
++    s_by_episode: dict[str, list[float]], *, clip: float, eps: float = EPS
++) -> tuple[dict[str, list[float]], dict[str, Any]]:
++    """S_{i,t} for every turn of every episode of one group.
++
++    Returns ``(S_by_episode, stats)``; ``stats`` holds mu, sigma (population),
++    the number of pooled turns, and how many values hit the clip.
++    """
++    if clip <= 0 or not math.isfinite(clip):
++        raise ValueError("clip must be a positive finite number")
++    pooled = [v for vals in s_by_episode.values() for v in vals]
++    for v in pooled:
++        if not math.isfinite(v):
++            raise ValueError("non-finite process signal")
++    n = len(pooled)
++    if n == 0:
++        return {k: [] for k in s_by_episode}, {"n_turns": 0, "mu": 0.0, "sigma": 0.0, "degenerate": True, "clipped": 0}
++    mu = sum(pooled) / n
++    sigma = math.sqrt(sum((v - mu) ** 2 for v in pooled) / n)
++    degenerate = sigma < eps
++    clipped = 0
++    out: dict[str, list[float]] = {}
++    for key, vals in s_by_episode.items():
++        row = []
++        for v in vals:
++            if degenerate:
++                row.append(0.0)
++                continue
++            z = (v - mu) / sigma
++            if z > clip:
++                z, clipped = clip, clipped + 1
++            elif z < -clip:
++                z, clipped = -clip, clipped + 1
++            row.append(z)
++        out[key] = row
++    return out, {"n_turns": n, "mu": mu, "sigma": sigma, "degenerate": degenerate, "clipped": clipped}
++
++
++def turn_advantages(
++    terminal_advantage: dict[str, float], S_by_episode: dict[str, list[float]], *, alpha: float
++) -> dict[str, list[float]]:
++    """A_{i,t} = A_i + alpha * S_{i,t} for every turn."""
++    if not math.isfinite(alpha):
++        raise ValueError("alpha must be finite")
++    out = {}
++    for key, S in S_by_episode.items():
++        A = terminal_advantage[key]
++        out[key] = [A + alpha * s for s in S]
++    return out
++
++
++def stratified_sample(n_turns: int, s_raw: list[float], budget: int, rng) -> tuple[list[int], dict[int, float], dict[str, Any]]:
++    """Training turns of one episode: event turns and quiet turns sampled separately.
++
++    Classes by the RAW process signal (not the standardised S, which is non-zero on quiet
++    turns too): event = ``s_raw != 0`` (positive or negative), quiet = ``s_raw == 0``.
++    T <= budget: every turn. One class empty: uniform without replacement from the other.
++    Both non-empty: event turns get at most half of the budget, quiet turns the rest; a
++    class that cannot fill its slots hands the remainder to the other, so both classes
++    always have at least one slot. Within a class: uniform without replacement with the
++    given rng (never "the first ones").
++
++    Weights: a turn drawn from a class of N_h turns with K_h slots weighs N_h / (T K_h), so
++    the weights of one episode sum to 1 and E[sum_s w_s f(t_s)] = mean_t f(t): the sample
++    estimates the plain per-episode turn average, no event is silently up-weighted.
++    """
++    if n_turns != len(s_raw):
++        raise ValueError("s_raw must have one entry per turn")
++    if budget < 1:
++        raise ValueError("budget must be >= 1")
++    T = n_turns
++    event = [t for t in range(T) if s_raw[t] != 0]
++    quiet = [t for t in range(T) if s_raw[t] == 0]
++    info: dict[str, Any] = {"n_turns": T, "n_event_turns": len(event), "n_quiet_turns": len(quiet), "budget": budget}
++    if T <= budget:
++        chosen = list(range(T))
++        info.update({"mode": "all", "slots_event": len(event), "slots_quiet": len(quiet)})
++        return chosen, {t: 1.0 / T for t in chosen}, info
++    if not event or not quiet:
++        pool = event or quiet
++        chosen = sorted(rng.sample(pool, budget))
++        info.update({"mode": "single_class", "slots_event": budget if event else 0, "slots_quiet": budget if quiet else 0})
++        return chosen, {t: 1.0 / budget for t in chosen}, info  # N_h / (T K_h) with N_h = T
++    if budget < 2:
++        raise ValueError("budget must be >= 2 when both event and quiet turns exist (each class needs a slot)")
++    k_event = min(len(event), budget // 2)
++    k_quiet = min(len(quiet), budget - k_event)
++    if k_quiet < budget - k_event:                       # quiet turns cannot fill their share
++        k_event = min(len(event), budget - k_quiet)
++    k_event, k_quiet = max(1, k_event), max(1, k_quiet)   # both non-empty classes are represented
++    pick_e = sorted(rng.sample(event, k_event))
++    pick_q = sorted(rng.sample(quiet, k_quiet))
++    w_e, w_q = len(event) / (T * k_event), len(quiet) / (T * k_quiet)
++    weights = {**{t: w_e for t in pick_e}, **{t: w_q for t in pick_q}}
++    chosen = sorted(pick_e + pick_q)
++    info.update({"mode": "stratified", "slots_event": k_event, "slots_quiet": k_quiet,
++                 "p_include_event": k_event / len(event), "p_include_quiet": k_quiet / len(quiet),
++                 "weight_event": w_e, "weight_quiet": w_q})
++    return chosen, weights, info
++
++
++def step_real_counts(n_samples: int, global_batch: int, n_steps: int) -> list[int]:
++    """Real (non-padding) samples of every optimizer step, as rl/train_rl.py lays them out:
++    step s takes rows [s*B, (s+1)*B); the partial last step is padded with weight-0 repeats."""
++    return [max(0, min(global_batch, n_samples - s * global_batch)) for s in range(n_steps)]
++
++
++def round_mean_denominators(sample_weights: list[float], global_batch: int, n_steps: int) -> tuple[list[float], float]:
++    """Loss denominators of the 'round_mean' normalisation used with stratified samples.
++
++    D_s = n_real(s) * (sum of all weights of the round / number of samples of the round).
++    Deterministic per step (no dependence on which samples the shuffle put together), counts
++    zero-advantage samples, excludes padding. With uniform weights it equals the sum of the
++    step's weights, i.e. the trainer's original denominator.
++    """
++    n = len(sample_weights)
++    mean_w = sum(sample_weights) / n if n else 0.0
++    return [c * mean_w for c in step_real_counts(n, global_batch, n_steps)], mean_w
++
++
++def check_turn_meta(
++    rows: list[dict[str, Any]],
++    meta: dict[str, Any] | None,
++    *,
++    expect_mode: str,
++    expect_alpha: float | None = None,
++    expect_s_clip: float | None = None,
++    expect_rules_version: str | None = None,
++) -> str:
++    """Trainer-side consistency check of samples.jsonl against turn_meta.json.
++
++    Returns the normalisation to use ("sum" = the original sum-of-weights denominator,
++    "round_mean" = the stratified-sample denominator) or raises ValueError. The new mode
++    must never fall back silently: ``expect_mode == "turn"`` with a non-zero alpha requires
++    the sidecar with matching alpha / clip / rules version and normalization round_mean;
++    any other mode requires that no sidecar describes these samples.
++    """
++    def num(name: str, value: Any, *, allow_none: bool = False) -> float | None:
++        """A finite float (or None when allowed); bool / str / NaN / inf / missing are refused."""
++        if value is None:
++            if allow_none:
++                return None
++            raise ValueError(f"{name} is missing")
++        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
++            raise ValueError(f"{name} must be a finite number, got {value!r}")
++        return float(value)
++
++    if expect_mode not in ("off", "shadow", "on", "turn"):
++        raise ValueError(f"unknown training mode {expect_mode!r}")
++    ea = num("expected alpha", expect_alpha, allow_none=True) or 0.0
++    ec = num("expected s_clip", expect_s_clip, allow_none=True)
++    turn_active = expect_mode == "turn" and ea != 0.0
++    if not turn_active:
++        if meta is not None:
++            raise ValueError(f"turn_meta.json present but the training mode is {expect_mode} (alpha={ea}); "
++                             "stale sidecar or wrong mode -- refusing")
++        return "sum"
++    if meta is None:
++        raise ValueError("training mode turn with alpha != 0 needs turn_meta.json next to samples.jsonl; missing -> refusing")
++    if not isinstance(meta, dict):
++        raise ValueError("turn_meta.json must be a JSON object")
++    # every field the trainer relies on must be present, of the right type and finite BEFORE any comparison
++    # (a NaN would pass a difference test)
++    n_meta = meta.get("samples")
++    if isinstance(n_meta, bool) or not isinstance(n_meta, int) or n_meta != len(rows):
++        raise ValueError(f"turn_meta samples {n_meta!r} != {len(rows)} rows")
++    if meta.get("normalization") != "round_mean" or meta.get("sampling") != "stratified_event_quiet":
++        raise ValueError(f"unexpected sampling/normalization in turn_meta: {meta.get('sampling')}/{meta.get('normalization')}")
++    m_alpha = num("turn_meta alpha", meta.get("alpha"))
++    m_clip = num("turn_meta s_clip", meta.get("s_clip"))
++    m_mean = num("turn_meta mean_weight", meta.get("mean_weight"))
++    m_rules = meta.get("rules_version")
++    if not isinstance(m_rules, str) or not m_rules.strip():
++        raise ValueError(f"turn_meta rules_version missing or not a string: {m_rules!r}")
++    if m_alpha == 0.0:
++        raise ValueError("turn_meta alpha is 0 but stratified samples were built")
++    if m_clip <= 0:
++        raise ValueError(f"turn_meta s_clip must be positive, got {m_clip}")
++    if abs(m_alpha - ea) > 1e-12:
++        raise ValueError(f"turn_meta alpha {m_alpha} != expected {ea}")
++    if ec is not None and abs(m_clip - ec) > 1e-12:
++        raise ValueError(f"turn_meta s_clip {m_clip} != expected {ec}")
++    if expect_rules_version is not None and m_rules != expect_rules_version:
++        raise ValueError(f"turn_meta rules_version {m_rules} != expected {expect_rules_version}")
++    n = len(rows)
++    if n == 0:
++        raise ValueError("no samples")
++    for r in rows:
++        w = num(f"weight of {r.get('episode')}:{r.get('turn')}", r.get("weight"))
++        num(f"advantage of {r.get('episode')}:{r.get('turn')}", r.get("advantage"))
++        if w <= 0:
++            raise ValueError(f"non-positive weight in {r.get('episode')}:{r.get('turn')}")
++    mean_w = sum(float(r["weight"]) for r in rows) / n
++    if abs(mean_w - m_mean) > 1e-9:
++        raise ValueError(f"turn_meta mean_weight {m_mean} != samples {mean_w}")
++    return "round_mean"
++
++
++def correction_stats(
++    s_by_episode: dict[str, list[float]],
++    S_by_episode: dict[str, list[float]],
++    mu: float,
++    sigma: float,
++    alpha: float,
++    sampled: dict[str, list[int]],
++    weights: dict[str, dict[int, float]],
++) -> dict[str, Any]:
++    """Positive / negative process corrections before and after clipping over the full
++    trajectories, the weighted contributions of the sampled turns, and per-class coverage."""
++    pre_pos = pre_neg = post_pos = post_neg = 0.0
++    samp_pos = samp_neg = 0.0
++    ev_pos = ev_neg = ev_pos_s = ev_neg_s = 0
++    for key, s in s_by_episode.items():
++        S = S_by_episode[key]
++        chosen = set(sampled.get(key, []))
++        for t, v in enumerate(s):
++            z = 0.0 if sigma <= 0 else (v - mu) / sigma
++            pre_pos += alpha * max(z, 0.0); pre_neg += alpha * min(z, 0.0)
++            post_pos += alpha * max(S[t], 0.0); post_neg += alpha * min(S[t], 0.0)
++            if v > 0:
++                ev_pos += 1; ev_pos_s += t in chosen
++            elif v < 0:
++                ev_neg += 1; ev_neg_s += t in chosen
++            if t in chosen:
++                w = weights.get(key, {}).get(t, 0.0)
++                c = w * alpha * S[t]
++                samp_pos += max(c, 0.0); samp_neg += min(c, 0.0)
++    return {
++        "full_trajectory_correction_pre_clip": {"positive": round(pre_pos, 6), "negative": round(pre_neg, 6)},
++        "full_trajectory_correction_post_clip": {"positive": round(post_pos, 6), "negative": round(post_neg, 6)},
++        "sampled_weighted_correction": {"positive": round(samp_pos, 6), "negative": round(samp_neg, 6)},
++        "event_turns_positive": ev_pos, "event_turns_positive_sampled": ev_pos_s,
++        "event_turns_negative": ev_neg, "event_turns_negative_sampled": ev_neg_s,
++        "coverage_positive": (ev_pos_s / ev_pos) if ev_pos else None,
++        "coverage_negative": (ev_neg_s / ev_neg) if ev_neg else None,
++    }
++
++
++def coverage_stats(
++    s_by_episode: dict[str, list[float]],
++    A_by_episode: dict[str, list[float]],
++    terminal_advantage: dict[str, float],
++    sampled_turns: dict[str, list[int]],
++) -> dict[str, Any]:
++    """How much of the process signal the sampled training turns actually carry.
++
++    Reported so that "the reward extractor was right but training rarely saw
++    it" is visible: turns with a positive / negative event, how many of them
++    were sampled, how often the correction flips the sign of the terminal
++    advantage, and how many sampled turns have a non-zero correction.
++    """
++    pos_total = neg_total = pos_sampled = neg_sampled = 0
++    flips = nonzero = sampled_total = 0
++    for key, s in s_by_episode.items():
++        chosen = set(sampled_turns.get(key, []))
++        for t, v in enumerate(s):
++            if v > 0:
++                pos_total += 1
++                pos_sampled += t in chosen
++            elif v < 0:
++                neg_total += 1
++                neg_sampled += t in chosen
++        A = terminal_advantage[key]
++        for t in chosen:
++            sampled_total += 1
++            if t < len(A_by_episode[key]):
++                a = A_by_episode[key][t]
++                nonzero += a != A
++                if A != 0 and a != 0 and (a > 0) != (A > 0):
++                    flips += 1
++    return {
++        "event_turns_pos": pos_total, "event_turns_pos_sampled": pos_sampled,
++        "event_turns_neg": neg_total, "event_turns_neg_sampled": neg_sampled,
++        "sampled_turns": sampled_total, "sampled_turns_corrected": nonzero,
++        "sampled_turns_sign_flipped": flips,
++    }
+diff --git a/rpent/tools/call_context.py b/rpent/tools/call_context.py
+new file mode 100644
+index 0000000..6922570
+--- /dev/null
++++ b/rpent/tools/call_context.py
+@@ -0,0 +1,48 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Identity of the tool call being executed, for the toolkit's records.
++
++The planner loop knows the provider's ``tool_call_id`` of the call it is
++dispatching (pydantic-ai ``RunContext.tool_call_id``); the toolkit does not.
++:func:`bound_call` publishes it through a :class:`contextvars.ContextVar`
++for the duration of one dispatch and restores the previous value in
++``finally``, so concurrent, failing or cancelled calls never see each
++other's identity. ``asyncio.to_thread`` copies the context into the worker
++thread, so a toolkit running in that thread reads the right value.
++"""
++
++from __future__ import annotations
++
++import contextlib
++from collections.abc import Iterator
++from contextvars import ContextVar
++from typing import Any
++
++_current: ContextVar[dict[str, Any] | None] = ContextVar("rpent_tool_call", default=None)
++
++
++@contextlib.contextmanager
++def bound_call(tool_call_id: str | None, **extra: Any) -> Iterator[None]:
++    """Bind the identity of the tool call about to be dispatched."""
++    token = _current.set({"tool_call_id": tool_call_id, **extra})
++    try:
++        yield
++    finally:
++        _current.reset(token)
++
++
++def current_call() -> dict[str, Any] | None:
++    """Identity bound by :func:`bound_call`, or None outside a bound dispatch."""
++    return _current.get()
+diff --git a/rpent/tools/toolkit.py b/rpent/tools/toolkit.py
+index 0fc6de0..35eea36 100644
+--- a/rpent/tools/toolkit.py
++++ b/rpent/tools/toolkit.py
+@@ -233,6 +233,7 @@ class Toolkit:
+         try:
+             started = time.perf_counter()
+             failed = False
++            self._before_tool_call(name, handler, input_dict)
+             try:
+                 result = handler(**input_dict)
+             except TypeError as e:
+@@ -251,6 +252,7 @@ class Toolkit:
+             except Exception as e:
+                 result = {"error": str(e), "traceback": traceback.format_exc()}
+                 failed = True
++            self._after_tool_call(name, handler, input_dict, result, failed)
+ 
+             if not _is_readonly(handler):
+                 elapsed_s = round(time.perf_counter() - started, 2)
+@@ -285,6 +287,26 @@ class Toolkit:
+                 self._active_operation = None
+                 operation.done_event.set()
+ 
++    def _before_tool_call(
++        self, name: str, handler: Callable[..., Any], input_dict: dict[str, Any]
++    ) -> None:
++        """Hook run inside the exclusive tool operation, right before ``handler``.
++
++        Default: nothing. Robot toolkits may observe the environment here
++        (e.g. the sim-truth recorder); the hook must not change the call.
++        """
++
++    def _after_tool_call(
++        self,
++        name: str,
++        handler: Callable[..., Any],
++        input_dict: dict[str, Any],
++        result: Any,
++        failed: bool,
++    ) -> None:
++        """Hook run right after ``handler`` returned or raised, before the
++        state capture. Default: nothing. ``result`` must not be modified."""
++
+     def _publish_step(self, record: StepRecord) -> None:
+         """Publish one recorded environment step to the dashboard sink."""
+         self._dashboard_events.emit(

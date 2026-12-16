@@ -1,0 +1,432 @@
+diff --git a/robots/robocasa/env_server.py b/robots/robocasa/env_server.py
+index a3b56fe..795dded 100644
+--- a/robots/robocasa/env_server.py
++++ b/robots/robocasa/env_server.py
+@@ -69,6 +69,48 @@ def _split_kwargs(split):
+     raise ValueError('split must be {None,"all","pretrain","target"}')
+ 
+ 
++def _patch_render_context_del():
++    """Make robosuite free a STALE render context in its own GL context (2026-11-08).
++
++    Every reset of the kitchen builds a new MjSim with a new MjRenderContextOffscreen; the old
++    one becomes unreachable garbage (a reference cycle). When Python's cycle collector finally
++    frees it, robosuite's ``MjRenderContext.__del__`` calls ``self.con.free()`` (mjr_freeContext)
++    while the LIVE context is current, so it deletes the live context's textures/framebuffers
++    (GL object ids are per-context integers starting at 1), and every later image is
++    uninitialised memory ("snow"). Measured on A100/H100 (x86): a plain ``gc.collect()`` after
++    the exam's facade + 2 resets turns agentview from noise score 4 to 84-88, with or without the
++    resume code; resume saves allocate enough to trigger that collection at the first save.
++
++    Fix: switch to the stale context's own GL context before freeing it; if that is not possible,
++    leave it allocated (one stale context per reset, the server lives one episode) rather than
++    free the live context's objects. Every render already makes its own context current again.
++    """
++    try:
++        from robosuite.utils import binding_utils as BU
++    except Exception:  # noqa: BLE001 - robosuite missing: nothing to patch
++        return
++    if getattr(BU.MjRenderContext, "_rpent_safe_del", False):
++        return
++
++    def _safe_del(self):
++        gl = getattr(self, "gl_ctx", None)
++        try:
++            gl.make_current()
++        except Exception:  # noqa: BLE001 - cannot select its own context: leak, never free the live one
++            return
++        try:
++            self.con.free()
++        except Exception:  # noqa: BLE001
++            pass
++        try:
++            gl.free()
++        except Exception:  # noqa: BLE001
++            pass
++
++    BU.MjRenderContext.__del__ = _safe_del
++    BU.MjRenderContext._rpent_safe_del = True
++
++
+ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
+     """Wraps the raw robosuite env and exposes ONLY basic calls via RPC.
+ 
+@@ -92,6 +134,8 @@ class RoboCasaEnvFacade(MainThreadServeMixin, BaseEnvFacade):
+         import robosuite
+         from robosuite.controllers import load_composite_controller_config
+ 
++        _patch_render_context_del()   # stale render contexts must not free the live one's GL objects
++
+         self.task_name = task_name
+         self.split = split
+         self.seed = seed
+diff --git a/robots/robocasa/memory.py b/robots/robocasa/memory.py
+index c1526cc..f53d9d6 100644
+--- a/robots/robocasa/memory.py
++++ b/robots/robocasa/memory.py
+@@ -16,6 +16,8 @@
+ 
+ from __future__ import annotations
+ 
++import os
++
+ import json
+ import re
+ from collections.abc import Mapping
+@@ -146,6 +148,11 @@ class TaskMemory:
+         if profile not in {"hf", "local"}:
+             raise ValueError(f"unsupported RoboCasa memory profile: {profile}")
+         root = Path(root).expanduser().resolve()
++        if zero_shot():
++            # Zero-shot arm (paper Table 5 definition): no task-specific and no
++            # Global Memory is selected, so neither the prompt nor the file tools
++            # can reach any memory file.
++            return cls(root, {}, (), (), profile, {})
+         wanted = task_files(task_name) if task_name is not None else ()
+         if not root.is_dir():
+             raise ValueError(f"RoboCasa memory directory not found: {root}")
+@@ -228,6 +235,11 @@ class TaskMemory:
+         }
+ 
+ 
++def zero_shot() -> bool:
++    """True when RPENT_ROBOCASA_ZERO_SHOT=1 disables every memory layer."""
++    return os.environ.get("RPENT_ROBOCASA_ZERO_SHOT", "") == "1"
++
++
+ def memory_from_variables(variables: Mapping[str, object]) -> TaskMemory:
+     """Resolve the same memory selection for prompt and toolkit construction."""
+     return TaskMemory.load(
+diff --git a/robots/robocasa/prompts/evaluate.py b/robots/robocasa/prompts/evaluate.py
+index b4e339d..01b8b92 100644
+--- a/robots/robocasa/prompts/evaluate.py
++++ b/robots/robocasa/prompts/evaluate.py
+@@ -18,7 +18,7 @@ from __future__ import annotations
+ 
+ from collections.abc import Mapping
+ 
+-from robots.robocasa.memory import memory_from_variables
++from robots.robocasa.memory import memory_from_variables, zero_shot
+ from rpent.prompt import common as base_prompt
+ from rpent.prompt.utils import BulletList, PromptNode
+ 
+@@ -205,7 +205,7 @@ def system_prompt(
+         selection = memory_from_variables(variables)
+         files = "\n".join(f"- {selection.root / name}" for name in selection.selected)
+     memory = MEMORY + f"\nAvailable memory files:\n{files}\n"
+-    return {
++    nodes = {
+         "Intro": PREAMBLE,
+         "Goal": GOAL,
+         "Rules": RULES,
+@@ -220,3 +220,7 @@ def system_prompt(
+         "Output": base_prompt.OUTPUT,
+         "Next": NEXT,
+     }
++    if zero_shot():
++        # Zero-shot arm: the Memory section is dropped entirely.
++        del nodes["Memory"]
++    return nodes
+diff --git a/rpent/cli/main.py b/rpent/cli/main.py
+index 7dd8912..6dab82b 100644
+--- a/rpent/cli/main.py
++++ b/rpent/cli/main.py
+@@ -54,7 +54,11 @@ from rpent.dashboard.events import (
+ )
+ from rpent.evaluation import RunFinalizationContext
+ from rpent.memory import MemoryManager
+-from rpent.planner.base import REASONING_EFFORTS, build_planner
++from rpent.planner.base import (
++    REASONING_EFFORTS,
++    api_planner_options,
++    build_planner,
++)
+ from rpent.planner.check import BASE_URL_ENV_BY_PLANNER
+ from rpent.robots import enumerate_robots, get_robot_spec, get_toolkit
+ from rpent.utils.logging import get_logger, init_output_dir
+@@ -152,6 +156,27 @@ def _build_argparser() -> argparse.ArgumentParser:
+     )
+     ap.add_argument("--max-turns", type=int, default=100)
+     ap.add_argument("--max-tokens", type=int, default=8192)
++    ap.add_argument(
++        "--no-send-back-thinking",
++        dest="send_back_thinking",
++        action="store_false",
++        help="API planner, openai-chat models only: do not resend earlier turns' "
++        "thinking with each request. Default: resend it, as pydantic-ai does.",
++    )
++    for flag, kind in (
++        ("--temperature", float),
++        ("--top-p", float),
++        ("--top-k", int),
++        ("--presence-penalty", float),
++        ("--generation-seed", int),
++    ):
++        ap.add_argument(
++            flag,
++            type=kind,
++            default=None,
++            help="API planner sampling setting. Default: not sent, so the "
++            "endpoint's own default applies.",
++        )
+     ap.add_argument(
+         "--reasoning-effort",
+         choices=REASONING_EFFORTS,
+@@ -306,6 +331,7 @@ def _start_continuation_session(
+         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
+         dashboard_events=dashboard_events,
+         no_images=args.no_images,
++        **api_planner_options(args),
+     )
+     system_prompt = prompt_bundle.render(
+         "system",
+@@ -452,6 +478,7 @@ def main() -> int:
+         claude_code_max_budget_usd=args.claude_code_max_budget_usd,
+         dashboard_events=dashboard_events,
+         no_images=args.no_images,
++        **api_planner_options(args),
+     )
+     prompt_bundle = robot_spec.prompts
+     prompt_vars = {**prompt_vars, "output_dir": output_dir}
+diff --git a/rpent/planner/api_loop.py b/rpent/planner/api_loop.py
+index fee7043..4881dee 100644
+--- a/rpent/planner/api_loop.py
++++ b/rpent/planner/api_loop.py
+@@ -27,6 +27,7 @@ import base64
+ import contextlib
+ import dataclasses
+ import json
++import os
+ import queue
+ from collections import deque
+ from collections.abc import Callable
+@@ -75,6 +76,37 @@ _MAX_HISTORY_IMAGE_BYTES = 4 * 1024 * 1024
+ #: frame exceeds the byte budget, so the model never loses its current view.
+ _MIN_RECENT_IMAGES = 2
+ 
++#: Count cap on history images (2026-11-08): vLLM rejects a request with more than
++#: QWEN_MAX_IMAGES (128) images, which ended long kitchen episodes as infrastructure
++#: errors. Newest images are kept first; older ones beyond the cap are dropped
++#: (text is kept). Pinned images are never dropped and are not counted.
++#: Enabled by the env var PLANNER_MAX_HISTORY_IMAGES (the paper's RoboCasa exams
++#: used 120). Not set -> no count cap (old behaviour).
++_DEFAULT_MAX_HISTORY_IMAGES = 120
++_IMAGE_CAP_MARGIN = 8
++
++
++def _is_pinned_image(item: Any) -> bool:
++    """Kitchen code has no pinned images; the desktop code marks them with PinnedImageContent."""
++    return type(item).__name__ == "PinnedImageContent"
++
++
++def _history_image_cap(n_pinned: int) -> int | None:
++    """Max number of unpinned history images to keep, or None when the cap is off."""
++    raw = os.environ.get("PLANNER_MAX_HISTORY_IMAGES", "").strip()
++    if not raw:
++        return None
++    try:
++        cap = int(raw)
++    except ValueError:
++        cap = _DEFAULT_MAX_HISTORY_IMAGES
++    try:
++        server_max = int(os.environ.get("QWEN_MAX_IMAGES", "128"))
++    except ValueError:
++        server_max = 128
++    cap = min(cap, server_max - n_pinned - _IMAGE_CAP_MARGIN)
++    return max(cap, _MIN_RECENT_IMAGES)
++
+ 
+ class ApiAgentLoop:
+     """Planner that runs the tool-calling loop via a pydantic-ai ``Agent``."""
+@@ -88,9 +120,11 @@ class ApiAgentLoop:
+         *,
+         dashboard_events: DashboardEventSink,
+         timeout_s: int | None = None,
++        sampling: dict | None = None,
+     ):
+         """Store the pydantic-ai model and the output-token cap."""
+         self._model = model
++        self._sampling = dict(sampling or {})
+         self._max_tokens = max_tokens
+         self._dashboard_events = dashboard_events
+         self._no_images = no_images
+@@ -368,7 +402,9 @@ class ApiAgentLoop:
+             self._model,
+             instructions=system_prompt or None,
+             tools=_build_tools(toolkit, no_images=self._no_images),
+-            model_settings=_build_model_settings(self._model, self._max_tokens),
++            model_settings=_build_model_settings(
++                self._model, self._max_tokens, self._sampling
++            ),
+             capabilities=[
+                 Thinking(effort=thinking_effort),
+                 ProcessHistory(processor=_prune_history_images),
+@@ -624,9 +660,28 @@ class _ApiDashboardSession:
+                     await self._control.tool_completed(self)
+ 
+ 
+-def _build_model_settings(model: Model, max_tokens: int) -> ModelSettings:
++def _build_model_settings(
++    model: Model, max_tokens: int, sampling: dict | None = None
++) -> ModelSettings:
+     """Build model settings, enabling prompt caching for Anthropic models."""
+     from pydantic_ai.models.anthropic import AnthropicModel, AnthropicModelSettings
++    from pydantic_ai.models.openai import OpenAIChatModel
++
++    # Only what the caller set is sent; the endpoint's defaults cover the rest.
++    sampling = dict(sampling or {})
++    extra: dict[str, Any] = {
++        name: sampling[name]
++        for name in ("temperature", "top_p", "presence_penalty")
++        if name in sampling
++    }
++    if "generation_seed" in sampling:
++        extra["seed"] = sampling["generation_seed"]
++    if "top_k" in sampling:
++        # Chat Completions has no top_k field; vLLM takes it in the body.
++        if isinstance(model, OpenAIChatModel):
++            extra["extra_body"] = {"top_k": sampling["top_k"]}
++        else:
++            extra["top_k"] = sampling["top_k"]
+ 
+     if isinstance(model, AnthropicModel):
+         return AnthropicModelSettings(
+@@ -634,14 +689,16 @@ def _build_model_settings(model: Model, max_tokens: int) -> ModelSettings:
+             anthropic_cache_instructions=True,
+             anthropic_cache_tool_definitions=True,
+             anthropic_cache_messages=True,
++            **extra,
+         )
+-    return ModelSettings(max_tokens=max_tokens)
++    return ModelSettings(max_tokens=max_tokens, **extra)
+ 
+ 
+ def _prune_history_images(messages: list[ModelMessage]) -> list[ModelMessage]:
+     """Drop old camera images so the resent request body stays bounded."""
+     # Every image in history, oldest -> newest: (msg_idx, part_idx, item_idx, nbytes).
+     located: list[tuple[int, int, int, int]] = []
++    n_pinned = 0
+     for mi, message in enumerate(messages):
+         for pi, part in enumerate(getattr(message, "parts", ()) or ()):
+             if not isinstance(part, UserPromptPart) or not isinstance(
+@@ -652,19 +709,34 @@ def _prune_history_images(messages: list[ModelMessage]) -> list[ModelMessage]:
+                 if isinstance(item, BinaryContent) and item.media_type.startswith(
+                     "image/"
+                 ):
++                    if _is_pinned_image(item):
++                        n_pinned += 1  # never dropped, not counted
++                        continue
+                     located.append((mi, pi, ii, len(item.data)))
+ 
+     if not located:
++        if n_pinned:
++            logger.info(f"history images: sent {n_pinned} (pinned {n_pinned}, dropped 0)")
+         return messages
+ 
+-    # Walk newest -> oldest, keeping images while under the byte budget.
++    cap = _history_image_cap(n_pinned)
++
++    # Walk newest -> oldest, keeping images while under the byte budget
++    # and (when the cap is on) the count cap.
+     keep: set[tuple[int, int, int]] = set()
+     total = 0
+     for rank, (mi, pi, ii, nbytes) in enumerate(reversed(located)):
++        if cap is not None and len(keep) >= cap:
++            break
+         if rank < _MIN_RECENT_IMAGES or total + nbytes <= _MAX_HISTORY_IMAGE_BYTES:
+             keep.add((mi, pi, ii))
+             total += nbytes
+ 
++    logger.info(
++        f"history images: sent {len(keep) + n_pinned} (unpinned {len(keep)}/{len(located)}, "
++        f"pinned {n_pinned}, dropped {len(located) - len(keep)}, count cap {cap if cap is not None else 'off'})"
++    )
++
+     if len(keep) == len(located):
+         return messages
+ 
+diff --git a/rpent/planner/base.py b/rpent/planner/base.py
+index 4b67205..171d0eb 100644
+--- a/rpent/planner/base.py
++++ b/rpent/planner/base.py
+@@ -170,6 +170,22 @@ def build_api_model(model: str | None, base_url: str | None = None) -> "Model":
+     return infer_model(model, provider_factory=_provider_factory)
+ 
+ 
++SAMPLING_OPTIONS = ("temperature", "top_p", "top_k", "presence_penalty", "generation_seed")
++
++
++def api_planner_options(args) -> dict:
++    """The API planner's optional CLI settings as ``build_planner`` keywords."""
++    sampling = {
++        name: getattr(args, name)
++        for name in SAMPLING_OPTIONS
++        if getattr(args, name, None) is not None
++    }
++    return {
++        "send_back_thinking": getattr(args, "send_back_thinking", True),
++        "sampling": sampling or None,
++    }
++
++
+ def build_planner(
+     planner_type: str,
+     *,
+@@ -185,6 +201,8 @@ def build_planner(
+     claude_code_max_budget_usd: float | None = None,
+     dashboard_events: DashboardEventSink,
+     no_images: bool = False,
++    send_back_thinking: bool = True,
++    sampling: dict | None = None,
+ ):
+     """Build a planner for the given backend, resolving credentials from env vars."""
+     # Imports are deferred to avoid a circular import: api_loop / claude_code /
+@@ -193,7 +211,39 @@ def build_planner(
+     if planner_type == "api":
+         from rpent.planner.api_loop import ApiAgentLoop
+ 
+-        api_model = build_api_model(model, base_url)
++        if send_back_thinking:
++            api_model = build_api_model(model, base_url)
++        else:
++            # pydantic-ai resends every earlier ThinkingPart as ``reasoning``.
++            # ``Model.profile`` is cached at construction, so the Chat Completions
++            # model is rebuilt with the same provider and the one profile switch
++            # that stops the resend.
++            from pydantic_ai.models import parse_model_id
++            from pydantic_ai.models.openai import OpenAIChatModel
++            from pydantic_ai.profiles.openai import OpenAIModelProfile
++
++            import inspect
++
++            from pydantic_ai.providers import infer_provider, infer_provider_class
++
++            build_api_model(model, base_url)  # same validation as the default path
++            provider_name, model_name = parse_model_id(model)
++            if provider_name != "openai-chat":
++                raise ValueError(
++                    "--no-send-back-thinking is only implemented for "
++                    f"'openai-chat:' models, got {model!r}"
++                )
++            api_model = OpenAIChatModel(
++                model_name,
++                provider=(
++                    infer_provider_class(provider_name)(base_url=base_url)
++                    if base_url
++                    and "base_url"
++                    in inspect.signature(infer_provider_class(provider_name).__init__).parameters
++                    else infer_provider(provider_name)
++                ),
++                profile=OpenAIModelProfile(openai_chat_send_back_thinking_parts=False),
++            )
+         api_timeout_s = planner_timeout_s
+         if api_timeout_s is None:
+             api_timeout_s = int(os.environ.get("CELL_TIMEOUT_S", "1200"))
+@@ -204,6 +254,7 @@ def build_planner(
+             dashboard_events=dashboard_events,
+             no_images=no_images,
+             timeout_s=api_timeout_s,
++            sampling=sampling,
+         )
+     if planner_type == "claude_code":
+         from rpent.planner.claude_code import ClaudeCodePlanner

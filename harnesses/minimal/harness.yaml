@@ -1,5 +1,5 @@
 # The minimal harness, runnable on a laptop without a GPU (fake model server, fake trainer):
-#   python rl/local_ctl.py train --config harnesses/minimal/harness.yaml --run-dir /tmp/minimal_run --weights w0 --rounds 2 --groups 6
+#   python -m agenticroborl.trainer.rl.local train --config harnesses/minimal/harness.yaml --run-dir /tmp/minimal_run --weights w0 --rounds 2 --groups 6
 name: minimal
 adapter: result_json
 tasks: tasks.jsonl

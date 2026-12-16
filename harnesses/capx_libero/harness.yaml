@@ -2,19 +2,20 @@
 # that calls the harness's APIs. Settings of the paper's CaP-X runs: ground-truth object state ("privileged" API,
 # env_configs/libero/franka_libero_goal_1.yaml), multi-turn, model outputs up to 32,768 tokens, CaP-X's own per-request
 # and per-trial limits raised at run time by run_episode.py (1,800 s / 2,400 s). Evaluation goes through the recording
-# proxy like a rollout (plain temperature-1 sampling).
+# proxy like a rollout (plain temperature-1 sampling). The paper trained with rl/train_rl.py (branch v0.1);
+# this file trains with agenticroborl/trainer/train_verl.py.
 #
 # Needs, in the environment of the controller:
 #   CAPX_DIR      a cap-x checkout with its LIBERO environment installed (its docs/libero-tasks.md)
 #   CAPX_PYTHON   the python of that environment (.venv-libero/bin/python)
 #   PLANNER_ENV   an environment with vLLM 0.28
-#   TRAIN_ENV     the environment of rl/train_rl.py
+#   TRAIN_ENV     the environment of agenticroborl/trainer/train_verl.py, with verl installed by scripts/install_verl.sh
 #
 # One controller per GPU, e.g. for GPU 0:
-#   python rl/local_ctl.py eval  --config harnesses/capx_libero/harness.yaml --run-dir runs/capx/g0 --weights <ckpt> --tag v000 \
+#   python -m agenticroborl.trainer.rl.local eval  --config harnesses/capx_libero/harness.yaml --run-dir runs/capx/g0 --weights <ckpt> --tag v000 \
 #          --init-key val_init_ids --shard 0/8 --var gpu=0 --var model_port=18110 --var proxy_port=18210
-#   python rl/local_ctl.py train --config harnesses/capx_libero/harness.yaml --run-dir runs/capx --weights <ckpt> \
-#          --rounds 15 --groups 64 --pool-report runs/capx/eval/v000/report.json --var gpu=0 --var model_port=18110 --var proxy_port=18210
+#   python -m agenticroborl.trainer.rl.local train --config harnesses/capx_libero/harness.yaml --run-dir runs/capx --weights <ckpt> \
+#          --rounds 15 --groups 64 --pool-report runs/capx/g0/eval/v000/report.json --var gpu=0 --var model_port=18110 --var proxy_port=18210
 name: capx_libero
 adapter: result_json
 tasks: tasks.jsonl                    # CaP-X's suites libero_{object,goal,spatial}_{swap,task}, 10 tasks each
@@ -44,8 +45,10 @@ build:
   turns_per_episode: 16
 train:
   cwd: ../..
-  # --ce_chunk 2048 on 141 GB GPUs, 512 on 80 GB GPUs
+  # The paper's CaP-X runs gave each GPU a similar number of tokens per step (rl/train_rl.py --plan balanced), because
+  # CaP-X samples vary a lot in length. agenticroborl/trainer/train_verl.py hands out a step's samples in order (stride): same gradient,
+  # but one GPU can get several long samples, so a step can be slower or run out of memory. If it does, train on
+  # more GPUs so that each GPU holds fewer samples per step.
   cmd: >-
-    $TRAIN_ENV/bin/torchrun --nproc_per_node 8 rl/train_rl.py --samples {samples} --model_path {weights0} --ref_files {weights0}
-    {resume_arg} --output_dir {new_weights} --lr 1e-6 --global_batch 128 --gpus_per_node 8 --plan balanced --mid_every 2
-    --ce_chunk 2048
+    $TRAIN_ENV/bin/torchrun --nproc_per_node 8 agenticroborl/trainer/train_verl.py --samples {samples} --model_path {weights0} --ref_files {weights0}
+    {resume_arg} --output_dir {new_weights} --lr 1e-6 --global_batch 128 --gpus_per_node 8

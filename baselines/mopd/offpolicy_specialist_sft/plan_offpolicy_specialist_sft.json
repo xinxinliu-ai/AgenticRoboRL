@@ -1,0 +1,370 @@
+{
+  "schema": 1,
+  "experiment_name": "offpolicy_specialist_sft",
+  "initial_checkpoint": "/path/to/shared_sft/checkpoint",
+  "output": "/path/to/mopd_runs/offpolicy_specialist_sft",
+  "policy_version": "offpolicy_teacher_v1",
+  "teachers": {
+    "libero_pro": "/path/to/teacher/libero_pro",
+    "robocasa": "/path/to/teacher/robocasa"
+  },
+  "sampling_strategy": "random_task_groups",
+  "sampling_seed": 2000,
+  "groups_per_domain_per_round": 32,
+  "attempts_per_group": 6,
+  "default_rounds": [
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "pilot_rounds": [
+    2
+  ],
+  "allowed_training_seed_range": [
+    11,
+    44
+  ],
+  "heldout_evaluation_seeds": {
+    "libero_pro": [
+      1,
+      2,
+      3,
+      4,
+      5,
+      6,
+      7,
+      8,
+      9,
+      10
+    ],
+    "robocasa": [
+      1,
+      2,
+      3,
+      4,
+      5
+    ]
+  },
+  "dataset": {
+    "filter_mode": "rft_success_only",
+    "supported_filter_modes": [
+      "all_valid",
+      "rft_success_only"
+    ],
+    "drop_post_success": true,
+    "turns_per_episode": 16,
+    "shuffle_seed": 3407,
+    "loss_norm": "episode_domain_balanced",
+    "supported_loss_norms": [
+      "episode_domain_balanced",
+      "episode_equal",
+      "token_mean"
+    ]
+  },
+  "training": {
+    "batch": 128,
+    "micro_batch": 1,
+    "lr": 1e-06,
+    "lr_schedule": "constant",
+    "warmup_steps": 0,
+    "min_lr_rate": 0.1,
+    "epochs": 1,
+    "max_grad_norm": 1.0,
+    "freeze_vision_tower": true,
+    "train_visual_merger": true,
+    "save_every_step_mid": true
+  },
+  "training_tasks": {
+    "libero_pro": [
+      {
+        "suite": "libero_10_swap",
+        "task": 0
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 1
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 2
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 3
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 5
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 6
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 7
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 0
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 1
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 2
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 3
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 5
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 6
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 7
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 8
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 1
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 2
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 3
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 6
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 9
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 0
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 1
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 2
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 3
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 4
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 5
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 6
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 8
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 9
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 1
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 2
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 4
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 8
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 9
+      },
+      {
+        "suite": "libero_object_task",
+        "task": 3
+      },
+      {
+        "suite": "libero_object_task",
+        "task": 6
+      },
+      {
+        "suite": "libero_object_task",
+        "task": 9
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 0
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 1
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 3
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 4
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 6
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 7
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 9
+      },
+      {
+        "suite": "libero_spatial_task",
+        "task": 3
+      },
+      {
+        "suite": "libero_spatial_task",
+        "task": 4
+      },
+      {
+        "suite": "libero_spatial_task",
+        "task": 6
+      },
+      {
+        "suite": "libero_spatial_task",
+        "task": 8
+      }
+    ],
+    "robocasa": [
+      {
+        "task_name": "ArrangeBreadBasket"
+      },
+      {
+        "task_name": "ArrangeTea"
+      },
+      {
+        "task_name": "BreadSelection"
+      },
+      {
+        "task_name": "CloseBlenderLid"
+      },
+      {
+        "task_name": "CloseFridge"
+      },
+      {
+        "task_name": "CoffeeSetupMug"
+      },
+      {
+        "task_name": "GarnishPancake"
+      },
+      {
+        "task_name": "GetToastedBread"
+      },
+      {
+        "task_name": "OpenCabinet"
+      },
+      {
+        "task_name": "OpenDrawer"
+      },
+      {
+        "task_name": "OpenStandMixerHead"
+      },
+      {
+        "task_name": "PackIdenticalLunches"
+      },
+      {
+        "task_name": "PickPlaceCounterToCabinet"
+      },
+      {
+        "task_name": "PickPlaceCounterToStove"
+      },
+      {
+        "task_name": "PickPlaceSinkToCounter"
+      },
+      {
+        "task_name": "PortionHotDogs"
+      },
+      {
+        "task_name": "PreSoakPan"
+      },
+      {
+        "task_name": "RinseSinkBasin"
+      },
+      {
+        "task_name": "ScrubCuttingBoard"
+      },
+      {
+        "task_name": "SetUpCuttingStation"
+      },
+      {
+        "task_name": "SlideDishwasherRack"
+      },
+      {
+        "task_name": "SteamInMicrowave"
+      },
+      {
+        "task_name": "StirVegetables"
+      },
+      {
+        "task_name": "StoreLeftoversInBowl"
+      },
+      {
+        "task_name": "TurnOffStove"
+      },
+      {
+        "task_name": "TurnOnMicrowave"
+      },
+      {
+        "task_name": "TurnOnSinkFaucet"
+      },
+      {
+        "task_name": "WaffleReheat"
+      },
+      {
+        "task_name": "WashFruitColander"
+      },
+      {
+        "task_name": "WashLettuce"
+      }
+    ]
+  }
+}

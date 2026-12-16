@@ -1,4 +1,4 @@
-"""The multi-machine controller (rl/multi_node_ctl.py) with the minimal harness: two "hosts" with two "GPUs" each, all
+"""The multi-machine controller (agenticroborl/trainer/rl/multi_node.py) with the minimal harness: two "hosts" with two "GPUs" each, all
 on this machine (cluster exec ""), sharing the run directory -- a whole RL round, an evaluation, and an episode whose
 worker vanished being handed out again under a new lease directory."""
 from __future__ import annotations
@@ -11,8 +11,12 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
 import yaml
 from conftest import ROOT
+pytest.importorskip("uvicorn")
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
 
 MIN = ROOT / "harnesses" / "minimal"
 ENV = {**os.environ, "MULTI_NODE_BEAT_S": "1"}
@@ -60,7 +64,7 @@ def setup(tmp_path, lease_s=600):
 
 
 def ctl(*args, timeout=300):
-    return subprocess.run([sys.executable, str(ROOT / "rl" / "multi_node_ctl.py"), *map(str, args)], capture_output=True,
+    return subprocess.run([sys.executable, str(ROOT / "agenticroborl/trainer/rl/multi_node.py"), *map(str, args)], capture_output=True,
                           text=True, cwd=str(ROOT), env=ENV, timeout=timeout)
 
 
@@ -121,8 +125,8 @@ def test_eval_over_two_hosts(tmp_path):
 def test_heartbeats_need_no_file_times(tmp_path):
     """liveness comes from new beat file names seen on the controller's clock: file modification times are never read
     (some shared file systems keep them unchanged when a file is touched)"""
-    sys.path.insert(0, str(ROOT / "rl"))
-    import multi_node_ctl as M
+    sys.path.insert(0, str(ROOT))
+    import agenticroborl.trainer.rl.multi_node as M
     d = tmp_path / "workers"; d.mkdir()
     b = M.Beats(d)
     (d / "h_g0~a.beat.1").touch(); (d / "h_g1~b.beat.7").touch()

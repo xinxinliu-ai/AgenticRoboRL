@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """A stand-in for the trainer (no GPU): checks the samples point at real proxy records and writes a "weights" dir.
-The real command is rl/train_rl.py; see harnesses/rpent_libero/harness.yaml."""
+The real command is agenticroborl/trainer/train_verl.py; see harnesses/rpent_libero/harness.yaml."""
 import argparse
 import gzip
 import json

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Full rewrite, step 0: sentence spans for ALL turns (same splitting as the pilot's build_pilot_inputs.py), plus the
+"""Full rewrite, step 0: sentence spans for ALL turns (same sentence splitting as build_pilot_inputs_v2.py), plus the
 candidate-number list for the visibility check on the replay shards.
 Outputs: full_v2/turn_plan_base.jsonl.gz, full_v2/candidate_numbers.jsonl"""
 import glob, gzip, json, os, re

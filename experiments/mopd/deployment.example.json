@@ -1,0 +1,22 @@
+{
+  "pod": "node-0",
+  "lock": "/tmp/mopd_continue.lock",
+  "commit": "HEAD",
+  "verl_src": "/path/to/verl",
+  "libero_code": "/path/to/RPent_f70d720_rl_patched",
+  "robocasa_code": "/path/to/RPent_v2_19d4079_patched",
+  "train_python": "/path/to/envs/train/bin/python",
+  "inference_python": "/path/to/envs/planner-vllm/bin/python",
+  "libero_pro_python": "/path/to/envs/rpent-py311/bin/python",
+  "robocasa_python": "/path/to/envs/robocasa-py310/bin/python",
+  "gpus": "0,1,2,3,4,5,6,7",
+  "gpus_per_node": 8,
+  "episodes_per_gpu": 2,
+  "sampling_pool": null,
+  "sampling_nodes": ["node-0"],
+  "sampling_scratch": null,
+  "environment": {
+    "HARNESS_VLA_ROOT": "/path/to/harness_vla",
+    "ROBOCASA_WORK_ROOT": "/path/to/robocasa_work"
+  }
+}

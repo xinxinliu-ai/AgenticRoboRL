@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A harness in 60 lines: the smallest program the RL core can train through (harnesses/minimal/README.md).
+"""A harness in 60 lines: the smallest program the RL core can train through (harnesses/README.md).
 
 A 1-D "gripper" starts at 0 and must stop exactly on the target. Each turn the agent shows the model where the gripper
 and the target are, the model answers "MOVE <n>", the agent moves. The episode ends on the target (success), past it

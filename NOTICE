@@ -1,9 +1,21 @@
 AgenticRoboRL
 Copyright 2026 The AgenticRoboRL Authors. Licensed under the Apache License, Version 2.0 (LICENSE).
 
-This repository contains or adapts code from:
+This repository contains, adapts, or interoperates with code and metadata from:
 
-- RPent (https://github.com/RLinf/RPent), Apache License 2.0: the patches in patches/rpent/ modify RPent files
-  (the changes are listed in patches/rpent/README.md); sft/rpent/replay_build.py imports RPent.
-- CaP-X (https://github.com/capgym/cap-x), MIT License: harnesses/capx_libero/run_episode.py imports and configures
-  CaP-X at run time; no CaP-X file is copied or modified.
+- RPent (https://github.com/RLinf/RPent), Apache License 2.0:
+  the patches in `patches/rpent/` (`rpent_f70d720.patch`, `rpent_rl_f70d720.patch`,
+  `rpent_f70d720_concurrency_fix.patch`, and `rpent_v2_19d4079.patch`) modify upstream RPent files
+  as documented in `patches/rpent/README.md`; `agenticroborl/trainer/sft/rpent/replay_build.py`,
+  `runner/`, and `agenticroborl/trainer/mopd/robot_rollout.py` import or invoke a patched RPent checkout at run time.
+- verl (https://github.com/volcengine/verl), Apache License 2.0:
+  `agenticroborl/trainer/train_verl.py` and `agenticroborl/trainer/losses.py` import FSDP2 engine utilities and
+  `verl.trainer.distillation.losses.distillation_ppo_loss` from an external `verl` checkout
+  (verified at commit `7e14b6be`); no `verl` source files are copied into this repository.
+- CaP-X (https://github.com/capgym/cap-x), MIT License:
+  `harnesses/capx_libero/run_episode.py` imports and configures CaP-X at run time; no CaP-X file is
+  copied or modified.
+- RV-ICL (https://github.com/BWR-hhh/rvicl), Apache License 2.0:
+  project page layout in `docs/index.html` adapts the RV-ICL template (license text at `docs/LICENSE-RV-ICL`).
+- LIBERO-Plus (https://github.com/sylvestf/LIBERO-plus), Apache License 2.0:
+  perturbation category and difficulty metadata in `runner/libero_plus_task_classification.json`.

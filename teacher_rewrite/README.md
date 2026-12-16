@@ -1,12 +1,12 @@
 # Removing teacher-only information from teacher reasoning (RPent SFT data)
 
-The RPent teacher (Qwen3.8-27B) reads Harness VLA's memory; the student does not. After `sft/rpent/replay_build.py`,
+The RPent teacher (Qwen3.8-27B) reads Harness VLA's memory; the student does not. After `agenticroborl/trainer/sft/rpent/replay_build.py`,
 a teacher turn whose reasoning refers to memory content is kept as history only, never as a training target. These
 scripts rewrite such turns so that more of them can be used: sentences that cite content the student cannot see are
 deleted or rewritten by the 27B model, every rewrite is checked automatically and then judged by the 27B model with
 reasoning on, and only turns that pass become targets.
 
-Input: the replay shards of `sft/rpent/replay_build.py` (tar files of per-episode JSON) and the memory files the
+Input: the replay shards of `agenticroborl/trainer/sft/rpent/replay_build.py` (tar files of per-episode JSON) and the memory files the
 teacher read. Order of the steps (as they were run; the working directory holds `turns/`, `pilot/` and `full_v2/`):
 
 | Step | Script | What it does |
@@ -22,8 +22,20 @@ teacher read. Order of the steps (as they were run; the working directory holds 
 | 6 | `finalize_v2.py` | final decision per turn -> `changes.jsonl` |
 | 7 | `apply_rewrite_to_shards.py`, `verify_shard.py` | write a cleaned copy of each replay shard (later history updated too) and check it against the original |
 
-Then `sft/rpent/build_index.py` on the cleaned shards. In the paper's data this raised the number of training targets
+Then `agenticroborl/trainer/sft/rpent/build_index.py` on the cleaned shards. In the paper's data this raised the number of training targets
 from 27,110 to 40,047 of 79,973 teacher turns.
 
 The two prep scripts were checked against the files the paper's run used: `make_number_lists.py` reproduces both
 number lists byte for byte, and `extract_turns.py` reproduces the extracted turns of a shard exactly (same content).
+
+## Minimal Invocation Sequence
+
+```bash
+mkdir -p turns    # extract_turns.py does not create this folder
+python teacher_rewrite/extract_turns.py shard_000.tar turns/turns_000.jsonl.gz
+python teacher_rewrite/make_number_lists.py /path/to/memory_dir turns/ pilot/
+# takes no arguments: reads turns/turns_*.jsonl.gz and pilot/, writes full_v2/turn_plan_base.jsonl.gz and full_v2/candidate_numbers.jsonl
+python teacher_rewrite/make_turn_plan_full.py
+python teacher_rewrite/strict_visibility.py shard_000.tar full_v2/candidate_numbers.jsonl full_v2/vis_000.jsonl
+python teacher_rewrite/build_pilot_inputs_v2.py full_v2/turn_plan_base.jsonl.gz full_v2/vis_000.jsonl full_v2/shard_000
+```

@@ -4,7 +4,7 @@ per episode same samples/turns; changed turns match changes.jsonl; every trainin
 source rules v1.3 (think + text + tool-call args); history assistant messages never still hold the old text of a changed turn.
 Usage: verify_shard.py <orig.tar> <new.tar> <changes.jsonl>"""
 import collections, hashlib, json, re, sys, tarfile
-sys.path.insert(0, "."); from source_rules import classify
+import os as _os; sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__))); from source_rules import classify
 SPLIT = re.compile(r"(?<=[.!?。])\s+|\n+")
 def members(path):
     with tarfile.open(path, mode="r|") as tf:

@@ -1,25 +1,32 @@
-# RPent (the VLA-calling harness of Harness VLA) on LIBERO-PRO, with the settings of the paper's runs.
+# RPent (the VLA-calling harness of Harness VLA) on LIBERO-PRO, with the settings of the paper's runs. The paper trained
+# with rl/train_rl.py (branch v0.1); this file trains with agenticroborl/trainer/train_verl.py.
 #
-# Needs, in the environment of the controller (see Prerequisites in README.md):
-#   RPENT_DIR        an RPent checkout at f70d720 with the patches in patches/rpent/ applied (see README.md;
-#                    rpent_f70d720.patch alone is the setup the paper's numbers were produced with)
+# Needs, in the environment of the controller (see docs/getting_started/installation.md):
+#   RPENT_DIR        an RPent checkout at f70d720 with rpent_rl_f70d720.patch applied (patches/rpent/README.md); the
+#                    evaluation's default --finish-rule direct (vars below) exists only in that patch
 #   RPENT_ENV        RPent's Python environment (with LIBERO-PRO)
 #   PLANNER_ENV      an environment with vLLM 0.28
-#   TRAIN_ENV        the environment of rl/train_rl.py
+#   TRAIN_ENV        the environment of agenticroborl/trainer/train_verl.py, with verl installed by scripts/install_verl.sh
 #   PI05_CHECKPOINT  the frozen VLA (RLinf-Pi05-LIBERO-130-fullshot-SFT);  SAM3_CHECKPOINT  sam3.pt
 #
 # One controller per GPU; give each its own GPU and ports, e.g. for GPU 3:
 #   --var gpu=3 --var model_port=18103 --var proxy_port=18203 --var vla_port=18303 --var sam3_port=18403
 #
-#   python rl/local_ctl.py eval  --config harnesses/rpent_libero/harness.yaml --run-dir runs/x/g0 --weights <ckpt dir> --tag v000 \
-#          --init-key val_init_ids --shard 0/8 --var gpu=0 --var model_port=18100 --var proxy_port=18200 --var vla_port=18300 --var sam3_port=18400
-#   python rl/local_ctl.py train --config harnesses/rpent_libero/harness.yaml --run-dir runs/x --weights <ckpt dir> \
-#          --rounds 6 --groups 64 --pool-report runs/x/eval/v000/report.json \
+#   python -m agenticroborl.trainer.rl.local eval  --config harnesses/rpent_libero/harness.yaml --run-dir runs/x/g0 --weights <ckpt dir> --tag v000 \
+#          --init-key eval_init_ids --shard 0/8 --var finish_rule_args= --var gpu=0 --var model_port=18100 --var proxy_port=18200 --var vla_port=18300 --var sam3_port=18400
+#   python -m agenticroborl.trainer.rl.local merge --tag v000 --out runs/x/pool_v000.json runs/x/g*/eval/v000/report.json
+#   python -m agenticroborl.trainer.rl.local train --config harnesses/rpent_libero/harness.yaml --run-dir runs/x --weights <ckpt dir> \
+#          --rounds 3 --groups 64 --pool-report runs/x/pool_v000.json \
 #          --var gpu=0 --var model_port=18100 --var proxy_port=18200 --var vla_port=18300 --var sam3_port=18400
+# The paper's run then evaluated v003 the same way and continued with --rounds 6 --pool-report <that report> in the
+# same --run-dir (docs/rl.md, "The RPent task pool").
+# The evaluations of that run (its task pools and its v006 checkpoint) ran without the simplified wrap-up rule, hence
+# --var finish_rule_args= above; leave it out to evaluate a Robo-MOPD checkpoint the way the Robo-MOPD paper did.
 name: rpent_libero
 adapter: rpent_libero                 # reads RPent's own transcript; no result.json needed
 tasks: tasks.jsonl                    # 8 suites x 10 tasks; train on inits 11-44, evaluate on 1-10, validate on 45-49
 group_size: 6
+group_alloc: suite                    # the same number of groups per suite each round, as in the paper's run
 episodes_parallel: 4                  # episodes sharing one GPU (the vLLM server below serves 4 at a time)
 proxy_port: "{proxy_port}"
 model:
@@ -36,11 +43,15 @@ services:
     cmd: >-
       PI05_CHECKPOINT_PATH=$PI05_CHECKPOINT $RPENT_ENV/bin/python -m rpent.robots.components.pi05_vla_server
       --transport http --host 127.0.0.1 --port {vla_port} --cuda-device {gpu}
+    ready_url: http://127.0.0.1:{vla_port}/call
+    ready_body: '{"method": "healthz", "args": [], "kwargs": {}}'
     ready_timeout_s: 900
   - name: sam3
     cmd: >-
       SAM3_CHECKPOINT_PATH=$SAM3_CHECKPOINT $RPENT_ENV/bin/python -m rpent.robots.components.sam3_server
       --transport http --host 127.0.0.1 --port {sam3_port} --cuda-device {gpu}
+    ready_url: http://127.0.0.1:{sam3_port}/call
+    ready_body: '{"method": "healthz", "args": [], "kwargs": {}}'
     ready_timeout_s: 900
 episode:
   # the layout the rpent_libero adapter expects: <run id>/<suite>/task_XX/seed_XXX/attempt_KK
@@ -49,7 +60,7 @@ episode:
   timeout_s: 7500                     # RPent's own limit is --planner-timeout-s 7200; this one only catches a hung process
   env: {MUJOCO_GL: egl, PYOPENGL_PLATFORM: egl, OPENAI_API_KEY: EMPTY}
   # training rollouts: the recording proxy replaces the sampling settings by plain temperature-1 sampling
-  # (rl/rl_sampling.py); a different generation seed per round and attempt
+  # (agenticroborl/rollout/sampling.py); a different generation seed per round and attempt
   cmd: >-
     $RPENT_ENV/bin/python -m rpent.cli.main --robot libero --libero-type pro
     --suite {suite} --task {task} --seed {init_id} --output-dir {episode_dir} --cuda-device {gpu}
@@ -59,6 +70,14 @@ episode:
     --max-turns 100 --max-tokens 32768 --planner-timeout-s 7200
     --temperature 1.0 --top-p 1.0 --presence-penalty 0.0
     --generation-seed $((({round} + 1) * 100000 + {attempt}))
+vars:
+  # The evaluation's wrap-up rule. Every Robo-MOPD evaluation on LIBERO-PRO ran with RPent's simplified wrap-up rule
+  # (--finish-rule direct: only the prompt and tool descriptions change; once the task is solved, the planner is told
+  # to call finish next instead of writing an audit; needs rpent_rl_f70d720.patch). The evaluations of the
+  # single-domain RL run (its task pools and its v006 checkpoint) and of the first paper ran without it: pass
+  # --var finish_rule_args= (empty) for those. The training rollouts in episode.cmd are those of the v006 run, which
+  # predates the rule, and do not use it.
+  finish_rule_args: "--finish-rule direct"
 eval:
   # the evaluation protocol of the paper (and of Harness VLA): no proxy, the planner's own sampling settings
   direct: true
@@ -69,7 +88,7 @@ eval:
     --vla-endpoint http://127.0.0.1:{vla_port} --sam3-endpoint http://127.0.0.1:{sam3_port}
     --planner api --model openai-chat:{weights} --knowledge-profile proven --no-send-back-thinking --reasoning-effort low
     --max-turns 100 --max-tokens 32768 --planner-timeout-s 7200
-    --temperature 1.0 --top-p 0.95 --top-k 20 --presence-penalty 1.5 --generation-seed 3407
+    --temperature 1.0 --top-p 0.95 --top-k 20 --presence-penalty 1.5 --generation-seed 3407 {finish_rule_args}
 build:
   turns_per_episode: 16
   # the length limits and the post-success rule were used from the round that produced v006 on
@@ -77,5 +96,5 @@ build:
 train:
   cwd: ../..
   cmd: >-
-    $TRAIN_ENV/bin/torchrun --nproc_per_node 8 rl/train_rl.py --samples {samples} --model_path {weights0} --ref_files {weights0}
+    $TRAIN_ENV/bin/torchrun --nproc_per_node 8 agenticroborl/trainer/train_verl.py --samples {samples} --model_path {weights0} --ref_files {weights0}
     {resume_arg} --output_dir {new_weights} --lr 1e-6 --global_batch 128 --gpus_per_node 8

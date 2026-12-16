@@ -1,0 +1,380 @@
+{
+  "schema": 2,
+  "last_round": 9,
+  "batch": 128,
+  "lr": 1e-06,
+  "evaluation_seeds": [
+    1,
+    2
+  ],
+  "initial_checkpoint": "/path/to/shared_sft/checkpoint",
+  "output": "/path/to/mopd_runs/pure_mopd",
+  "teachers": {
+    "libero_pro": "/path/to/teacher/libero_pro",
+    "robocasa": "/path/to/teacher/robocasa"
+  },
+  "rationale": "Robo-MOPD (pure multi-teacher on-policy distillation): 8 online rounds (rounds 2..9) from the shared cross-domain SFT student checkpoint with a fresh optimizer. Each round samples 32 groups x 6 attempts = 192 episodes per domain (384 episodes total) from the fixed 78-task active pool (48 LIBERO-PRO + 30 RoboCasa365 tasks) on training seeds 11..44 using sampling_seed 2000 without repeating task-seed pairs across rounds. All-success groups are dropped while mixed and all-failure groups are retained for routed specialist token KL supervision under episode_token and preset 0.5/0.5 domain normalization.",
+  "robocasa_task_source": "robots/robocasa/eval/target50.json (50-task RoboCasa365 benchmark)",
+  "initial_is_raw_student": true,
+  "evaluation_every": 0,
+  "loss_norm": "episode_token",
+  "success_reward": "off",
+  "sampling_strategy": "random_task_groups",
+  "groups_per_domain_per_round": 32,
+  "attempts_per_group": 6,
+  "sampling_seed": 2000,
+  "task_pool_filter": "Shared 78-task active pool (48/80 LIBERO-PRO, 30/50 RoboCasa365) where initial shared SFT student success rate lies in [10%, 90%] inclusive.",
+  "micro_batch": 1,
+  "turns_per_episode": 16,
+  "drop_post_success": true,
+  "evaluation_tasks": {
+    "libero_pro": [
+      {
+        "suite": "libero_spatial_task",
+        "task": 0
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 0
+      },
+      {
+        "suite": "libero_object_task",
+        "task": 0
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 0
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 0
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 0
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 0
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 0
+      }
+    ],
+    "robocasa": [
+      {
+        "task_name": "CloseBlenderLid"
+      },
+      {
+        "task_name": "CloseFridge"
+      },
+      {
+        "task_name": "CloseToasterOvenDoor"
+      },
+      {
+        "task_name": "CoffeeSetupMug"
+      },
+      {
+        "task_name": "ScrubCuttingBoard"
+      },
+      {
+        "task_name": "StackBowlsCabinet"
+      },
+      {
+        "task_name": "ArrangeBreadBasket"
+      },
+      {
+        "task_name": "ArrangeTea"
+      }
+    ]
+  },
+  "training_tasks": {
+    "libero_pro": [
+      {
+        "suite": "libero_10_swap",
+        "task": 0
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 1
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 2
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 3
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 5
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 6
+      },
+      {
+        "suite": "libero_10_swap",
+        "task": 7
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 0
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 1
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 2
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 3
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 5
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 6
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 7
+      },
+      {
+        "suite": "libero_10_task",
+        "task": 8
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 1
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 2
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 3
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 6
+      },
+      {
+        "suite": "libero_goal_swap",
+        "task": 9
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 0
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 1
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 2
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 3
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 4
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 5
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 6
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 8
+      },
+      {
+        "suite": "libero_goal_task",
+        "task": 9
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 1
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 2
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 4
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 8
+      },
+      {
+        "suite": "libero_object_swap",
+        "task": 9
+      },
+      {
+        "suite": "libero_object_task",
+        "task": 3
+      },
+      {
+        "suite": "libero_object_task",
+        "task": 6
+      },
+      {
+        "suite": "libero_object_task",
+        "task": 9
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 0
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 1
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 3
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 4
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 6
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 7
+      },
+      {
+        "suite": "libero_spatial_swap",
+        "task": 9
+      },
+      {
+        "suite": "libero_spatial_task",
+        "task": 3
+      },
+      {
+        "suite": "libero_spatial_task",
+        "task": 4
+      },
+      {
+        "suite": "libero_spatial_task",
+        "task": 6
+      },
+      {
+        "suite": "libero_spatial_task",
+        "task": 8
+      }
+    ],
+    "robocasa": [
+      {
+        "task_name": "ArrangeBreadBasket"
+      },
+      {
+        "task_name": "ArrangeTea"
+      },
+      {
+        "task_name": "BreadSelection"
+      },
+      {
+        "task_name": "CloseBlenderLid"
+      },
+      {
+        "task_name": "CloseFridge"
+      },
+      {
+        "task_name": "CoffeeSetupMug"
+      },
+      {
+        "task_name": "GarnishPancake"
+      },
+      {
+        "task_name": "GetToastedBread"
+      },
+      {
+        "task_name": "OpenCabinet"
+      },
+      {
+        "task_name": "OpenDrawer"
+      },
+      {
+        "task_name": "OpenStandMixerHead"
+      },
+      {
+        "task_name": "PackIdenticalLunches"
+      },
+      {
+        "task_name": "PickPlaceCounterToCabinet"
+      },
+      {
+        "task_name": "PickPlaceCounterToStove"
+      },
+      {
+        "task_name": "PickPlaceSinkToCounter"
+      },
+      {
+        "task_name": "PortionHotDogs"
+      },
+      {
+        "task_name": "PreSoakPan"
+      },
+      {
+        "task_name": "RinseSinkBasin"
+      },
+      {
+        "task_name": "ScrubCuttingBoard"
+      },
+      {
+        "task_name": "SetUpCuttingStation"
+      },
+      {
+        "task_name": "SlideDishwasherRack"
+      },
+      {
+        "task_name": "SteamInMicrowave"
+      },
+      {
+        "task_name": "StirVegetables"
+      },
+      {
+        "task_name": "StoreLeftoversInBowl"
+      },
+      {
+        "task_name": "TurnOffStove"
+      },
+      {
+        "task_name": "TurnOnMicrowave"
+      },
+      {
+        "task_name": "TurnOnSinkFaucet"
+      },
+      {
+        "task_name": "WaffleReheat"
+      },
+      {
+        "task_name": "WashFruitColander"
+      },
+      {
+        "task_name": "WashLettuce"
+      }
+    ]
+  }
+}

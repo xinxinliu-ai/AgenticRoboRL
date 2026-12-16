@@ -101,6 +101,10 @@ def free_port():
 
 
 def test_capx_wrapper_through_the_controller(tmp_path):
+    pytest.importorskip("uvicorn")
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    pytest.importorskip("requests")
     fake = tmp_path / "fake_capx"; (fake / "capx" / "envs").mkdir(parents=True); (fake / "env_configs").mkdir()
     (fake / "capx" / "__init__.py").write_text(""); (fake / "capx" / "envs" / "__init__.py").write_text("")
     (fake / "capx" / "envs" / "runner.py").write_text("MAX_TRIAL_RETRIES = 3\nTRIAL_TIMEOUT_SECONDS = 1000\n")
@@ -121,7 +125,7 @@ def test_capx_wrapper_through_the_controller(tmp_path):
                                                          "init_ids": [11, 12], "eval_init_ids": [1]}) for t in (0, 1, 9)) + "\n")
     (d / "harness.yaml").write_text(yaml.safe_dump(cfg))
     run = tmp_path / "run"
-    r = subprocess.run([sys.executable, str(ROOT / "rl" / "local_ctl.py"), "train", "--config", str(d / "harness.yaml"), "--run-dir", str(run),
+    r = subprocess.run([sys.executable, str(ROOT / "agenticroborl/trainer/rl/local.py"), "train", "--config", str(d / "harness.yaml"), "--run-dir", str(run),
                         "--weights", "ckpt", "--rounds", "1", "--groups", "3", "--var", "gpu=0"], capture_output=True, text=True, cwd=str(ROOT))
     assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-3000:]
     eps = run / "rounds" / "r0" / "eps"

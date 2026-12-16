@@ -1,3 +1,15 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+.ruff_cache/
+.venv*/
+*.egg-info/
+
+# Local MOPD / deployment configs
+agenticroborl/configs/mopd_config.json
+agenticroborl/configs/mopd_config.local.json
+experiments/mopd/deployment.json
+/deployment.json
+
+# verl checkout made by scripts/install_verl.sh (pinned in 3rdparty/verl/UPSTREAM)
+/3rdparty/verl/src/

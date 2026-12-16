@@ -9,7 +9,7 @@ A rewritten turn goes on to the judge only if ALL hold:
    deleted characters <= 50% of think+text
 Usage: check_edits_v2.py <outdir>   (reads outdir/turn_plan.jsonl, outdir/responses.jsonl; writes outdir/checked.jsonl)"""
 import collections, json, re, sys
-sys.path.insert(0, "."); from source_rules import classify
+import os as _os; sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__))); from source_rules import classify
 NUM = re.compile(r"-?\d+(?:\.\d+)?")
 WORD = re.compile(r"[A-Za-z_]+")
 REPL = re.compile(r"\b(guidance|solution|proven|documented|winning|winner|initial reference|baseline|known[- ]good)\b", re.I)

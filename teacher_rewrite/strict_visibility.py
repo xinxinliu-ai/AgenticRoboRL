@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Like leftover_visibility.py, but stricter: "visible" = student system prompt, first user message, tool results and
+"""Strict number-visibility check: "visible" = student system prompt, first user message, tool results and
 tool-call arguments before this turn; the assistant's own earlier free text is NOT counted (it may itself repeat memory numbers).
 A number also counts as visible when a visible number rounds to it at its own precision (e.g. -0.0241 -> -0.024).
 Usage: strict_visibility.py <shard.tar> <numbers.jsonl> <out.jsonl>"""
-import json, re, sys, tarfile
+import json, os, re, sys, tarfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from number_provenance import norm_forms
 NUMV = re.compile(r"-?\d+\.\d+")
 def rounds_to(x, vals):

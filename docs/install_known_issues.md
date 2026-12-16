@@ -1,9 +1,19 @@
 # Known install issues
 
-Both issues below hit every fresh install of the RPent environment
-([README → RPent](../README.md#rpent)); neither is specific to a GPU vendor.
-Both were reported in
-[#3](https://github.com/xinxinliu-ai/AgenticRoboRL/issues/3).
+The three issues below hit every fresh install of the RPent environment
+([Installation → RPent](getting_started/installation.md#rpent)); none is specific to a GPU vendor.
+Items 1–2 were reported in
+[#3](https://github.com/xinxinliu-ai/AgenticRoboRL/issues/3), and item 3 in
+[#7](https://github.com/xinxinliu-ai/AgenticRoboRL/issues/7).
+
+To apply all three fixes at once (and verify the resulting LIBERO-PRO assets),
+run:
+
+```bash
+RPENT_ENV=/path/to/rpent_venv bash scripts/fix_rpent_install.sh
+```
+
+Or apply each fix individually below.
 
 ## 1. sam3 0.1.4 ships without its BPE vocabulary
 
@@ -48,3 +58,56 @@ EOF
 > [!NOTE]
 > Reinstalling the RPent extras restores liberopro's original files and
 > silently undoes this edit — re-run the snippet above after any reinstall.
+
+## 3. liberopro ships 0-state init files for three LIBERO-PRO tasks
+
+**Symptom:** `libero_spatial_task` tasks 3 and 7 and `libero_10_task` task 2
+have 0 initialization states (tracked upstream in
+[RLinf/RPent#246](https://github.com/RLinf/RPent/issues/246)), so 30 of the
+800 LIBERO-PRO evaluation episodes cannot run (and
+`runner/check_libero_assets.py` aborts before evaluation).
+
+**Cause:** the `rpent-liberopro` package bundles 0-state placeholder
+`.pruned_init` archives for those three perturbation tasks.
+
+**Fix:** sync the complete `bddl_files/` and `init_files/` from the official
+Hugging Face dataset
+[`zhouxueyang/LIBERO-Pro`](https://huggingface.co/datasets/zhouxueyang/LIBERO-Pro)
+(all 80 tasks × 50 init states) into the directories `liberopro` reads from:
+
+```bash
+HF_HUB_OFFLINE=0 $RPENT_ENV/bin/python - <<'EOF'
+import os, shutil, tempfile
+import liberopro.liberopro as lp
+from huggingface_hub import snapshot_download
+
+bddl_dst = os.path.abspath(lp.get_libero_path("bddl_files"))
+init_dst = os.path.abspath(lp.get_libero_path("init_states"))
+with tempfile.TemporaryDirectory() as tmp:
+    snapshot_download(
+        repo_id="zhouxueyang/LIBERO-Pro",
+        repo_type="dataset",
+        local_dir=tmp,
+        allow_patterns=["bddl_files/**", "init_files/**"],
+    )
+    shutil.copytree(os.path.join(tmp, "bddl_files"), bddl_dst, dirs_exist_ok=True)
+    shutil.copytree(os.path.join(tmp, "init_files"), init_dst, dirs_exist_ok=True)
+print("Synced into:", bddl_dst, init_dst)
+EOF
+```
+
+Verify from the repo root that all 8 suites × 10 tasks report 50 init states
+each:
+
+```bash
+$RPENT_ENV/bin/python runner/check_libero_assets.py --libero-type pro \
+  --suite libero_spatial_task --suite libero_spatial_swap \
+  --suite libero_object_task --suite libero_object_swap \
+  --suite libero_goal_task --suite libero_goal_swap \
+  --suite libero_10_task --suite libero_10_swap \
+  --tasks 0-9
+```
+
+> [!NOTE]
+> Reinstalling the RPent extras overwrites `liberopro`'s bundled assets back
+> to the placeholders — re-run the sync snippet above after any reinstall.

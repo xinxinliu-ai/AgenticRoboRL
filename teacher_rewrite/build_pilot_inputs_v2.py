@@ -11,7 +11,7 @@ Changes vs v1:
  - every sentence is sent (flagged or not) and the model must also handle follow-ups of removed content.
 Usage: build_pilot_inputs_v2.py <turn_plan_in.jsonl> <visibility.jsonl> <outdir>"""
 import collections, gzip, json, os, re, sys
-sys.path.insert(0, "."); from source_rules import classify
+import os as _os; sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__))); from source_rules import classify
 NUM = re.compile(r"(?<![\w.])-?\d+\.\d{2,}|(?<![\w.])-?\d{4,}(?![\w.])")
 def numre(n): return re.compile(r"(?<![\d.])" + re.escape(n) + r"(?!\d)")
 def main():

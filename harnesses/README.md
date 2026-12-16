@@ -1,6 +1,6 @@
 # Harnesses
 
-The RL core (`rl/proxy.py` -> `rl/build_round.py` -> `rl/train_rl.py`) trains the model *inside* a harness without
+The RL core (`agenticroborl/rollout/proxy.py` -> `agenticroborl/trainer/rl/build_round.py` -> `agenticroborl/trainer/train_verl.py`) trains the model *inside* a harness without
 changing the harness. It needs three things from it, and nothing else:
 
 | What | How the harness provides it |
@@ -9,8 +9,8 @@ changing the harness. It needs three things from it, and nothing else:
 | Which episodes belong together | It can be started for a given task and initial state (`{task_id}`, `{init_id}`): the controller runs `group_size` episodes of the same pair and compares them with each other. |
 | How each episode ended | A `result.json` in the episode directory: `{"reward": 1.0, "valid": true}` (optional: `"requests"`, the number of model calls; `"end_turn"`, the call after which the task was already done). |
 
-A harness is described by a `harness.yaml` (format: `rl/harness_cfg.py`) and a `tasks.jsonl`, and read by an adapter
-(`rl/adapters/`): `result_json` for the contract above, or one written for a harness that already has its own records.
+A harness is described by a `harness.yaml` (format: `agenticroborl/trainer/rl/harness_config.py`) and a `tasks.jsonl`, and read by an adapter
+(`agenticroborl/data/adapters/`): `result_json` for the contract above, or one written for a harness that already has its own records.
 
 | Directory | Harness | Adapter |
 |---|---|---|
@@ -21,7 +21,7 @@ A harness is described by a `harness.yaml` (format: `rl/harness_cfg.py`) and a `
 Try the whole loop on a laptop:
 
 ```bash
-python rl/local_ctl.py train --config harnesses/minimal/harness.yaml --run-dir /tmp/minimal_run --weights w0 --rounds 2 --groups 6
+python -m agenticroborl.trainer.rl.local train --config harnesses/minimal/harness.yaml --run-dir /tmp/minimal_run --weights w0 --rounds 2 --groups 6
 ```
 
 ## Adding a harness
@@ -34,4 +34,5 @@ python rl/local_ctl.py train --config harnesses/minimal/harness.yaml --run-dir /
 4. Write `harness.yaml`; use `adapter: result_json`.
 
 Limits today: the proxy speaks OpenAI chat completions without streaming, the model server must return token ids and
-log-probabilities the way vLLM does, and `rl/train_rl.py` has only been validated with Qwen3.5-9B.
+log-probabilities the way vLLM does, and `agenticroborl/trainer/train_verl.py` has only been used with Qwen3.5-9B (RPent on LIBERO-PRO
+and Robo-MOPD; CaP-X was trained with the paper's `rl/train_rl.py`, branch `v0.1`).
